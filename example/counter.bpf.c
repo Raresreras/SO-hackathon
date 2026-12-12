@@ -3,10 +3,12 @@
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
-/* Set by user space before the program is loaded. */
+#define SYS_WRITE 1
+
+/* Set by user space before the program is loaded */
 const volatile __u32 target_tgid;
 
-/* A single counter shared with user space. */
+/* Counter for write syscalls shared with user space */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
@@ -14,9 +16,17 @@ struct {
 	__type(value, __u64);
 } syscall_count SEC(".maps");
 
-/* Runs every time any thread on the system enters a syscall. */
+/* Counter for failed syscalls shared with user space */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} failed_count SEC(".maps");
+
+/* Runs every time any thread on the system enters a syscall */
 SEC("tracepoint/raw_syscalls/sys_enter")
-int on_sys_enter(void *ctx)
+int on_sys_enter(struct trace_event_raw_sys_enter *ctx)
 {
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
 	__u32 zero = 0;
@@ -25,9 +35,34 @@ int on_sys_enter(void *ctx)
 	if (tgid != target_tgid)
 		return 0;
 
+	if (ctx->id != SYS_WRITE)
+		return 0;
+
 	count = bpf_map_lookup_elem(&syscall_count, &zero);
+	if (count) {
+		__sync_fetch_and_add(count, 1);
+		bpf_printk("pid %u: write count %llu", tgid, *count);
+	}
+	return 0;
+}
+
+/* Runs every time any thread on the system exits a syscall */
+SEC("tracepoint/raw_syscalls/sys_exit")
+int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
+{
+	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+	__u32 zero = 0;
+	__u64 *count;
+
+	if (tgid != target_tgid)
+		return 0;
+
+	if (ctx->ret >= 0)
+		return 0;
+
+	count = bpf_map_lookup_elem(&failed_count, &zero);
 	if (count)
 		__sync_fetch_and_add(count, 1);
-		bpf_printk("pid %u: syscall %%llu", tgid, *count);
+
 	return 0;
 }

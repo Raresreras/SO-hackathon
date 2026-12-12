@@ -3,11 +3,11 @@
 A minimal eBPF program that counts the system calls made by a process.
 Read it before starting the observer: it uses the same building blocks.
 
-| File | Role |
-| ---- | ---- |
+| File            | Role |
+| --------------- | ---- |
 | `counter.bpf.c` | kernel side: runs on every `sys_enter` and increments a counter in a map |
-| `main.c` | user side: loads the program, reads the map every second |
-| `BUILD.bazel` | generates `vmlinux.h`, compiles the BPF object, generates the skeleton |
+| `main.c`        | user side: loads the program, reads the map every second                 |
+| `BUILD.bazel`   | generates `vmlinux.h`, compiles the BPF object, generates the skeleton   |
 
 ## Build pipeline
 
