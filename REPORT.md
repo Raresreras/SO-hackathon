@@ -100,8 +100,8 @@ The goal of this project is to design, implement, and evaluate a fast Linux syst
 
 ### BTRFS vs EXT4 speed
 
-![Tool comparison chart t14](media/tool_comparison_t14.png)
-![Tool comparison chart t580](media/tool_comparison_t580.png)
+![Tool comparison chart (T14)](media/t14/tool_comparison_t14.png)
+![Tool comparison chart (T580)](media/t580/tool_comparison_t580.png)
 
 We can see that the btrfs file-system has worse results when compared to an ext4 file-system, especially for our observer.
 
