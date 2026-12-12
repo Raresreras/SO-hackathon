@@ -16,6 +16,14 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
  */
 const volatile bool follow_children;
 
+/*
+ * Syscalls at least this long are sent to user space as slow_event, with a
+ * user-space stack trace. User space raises it during an interval so that
+ * only calls that can still enter a top-N list are sent. U64_MAX disables
+ * the events.
+ */
+volatile __u64 report_min_ns = ~0ULL;
+
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, MAX_TARGETS);
@@ -38,6 +46,20 @@ struct {
 	__type(key, __u32); /* tgid */
 	__type(value, struct syscall_stats);
 } stats SEC(".maps");
+
+/* Per-syscall breakdown of every observed process. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(max_entries, MAX_SYSCALL_SLOTS);
+	__type(key, struct syscall_id_key);
+	__type(value, struct syscall_id_stats);
+} syscall_stats_by_id SEC(".maps");
+
+/* Slow syscalls, consumed by user space. */
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 256 * 1024);
+} slow_events SEC(".maps");
 
 static __always_inline bool is_target(__u64 pid_tgid)
 {
@@ -76,6 +98,58 @@ static __always_inline __u32 duration_bucket(__u64 ns)
 		return 3;
 	}
 	return 4; // >= 10ms case
+}
+
+/* Count the call in its (process, syscall) slot of the breakdown. */
+static __always_inline void record_by_id(struct trace_event_raw_sys_exit *ctx,
+					 __u64 pid_tgid, __u64 duration)
+{
+	struct syscall_id_key key = {.tgid = pid_tgid >> 32};
+	struct syscall_id_stats zero = {};
+	struct syscall_id_stats *s;
+
+	if (ctx->id < 0 || ctx->id >= MAX_SYSCALLS)
+		return;
+	key.id = ctx->id;
+
+	s = bpf_map_lookup_elem(&syscall_stats_by_id, &key);
+	if (!s) {
+		bpf_map_update_elem(&syscall_stats_by_id, &key, &zero,
+				    BPF_NOEXIST);
+		s = bpf_map_lookup_elem(&syscall_stats_by_id, &key);
+		if (!s)
+			return;
+	}
+
+	s->count++;
+	s->total_ns += duration;
+	if (ctx->ret < 0)
+		s->errors++;
+}
+
+/* Send a slow syscall, with its user-space stack, to user space. */
+static __always_inline void report_slow(struct trace_event_raw_sys_exit *ctx,
+					struct syscall_stats *stats,
+					__u64 pid_tgid, __u64 duration)
+{
+	struct slow_event *e;
+
+	e = bpf_ringbuf_reserve(&slow_events, sizeof(*e), 0);
+	if (!e) {
+		stats->slow_events_dropped++;
+		return;
+	}
+
+	e->duration_ns = duration;
+	e->ret = ctx->ret;
+	e->tgid = pid_tgid >> 32;
+	e->tid = (__u32)pid_tgid;
+	e->syscall_id = ctx->id;
+	bpf_get_current_comm(e->comm, sizeof(e->comm));
+	e->stack_size = bpf_get_stack(ctx, e->stack, sizeof(e->stack),
+				      BPF_F_USER_STACK);
+
+	bpf_ringbuf_submit(e, 0);
 }
 
 // Close to a producer
@@ -126,7 +200,6 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	struct syscall_stats *stats;
 	__u64 *start;
 	__u64 duration;
-	__u32 b;
 
 	// pid isnt the target
 	if (!is_target(pid_tgid))
@@ -159,6 +232,11 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	if (ctx->ret < 0) {
 		stats->errors++;
 	}
+
+	record_by_id(ctx, pid_tgid, duration);
+
+	if (duration >= report_min_ns)
+		report_slow(ctx, stats, pid_tgid, duration);
 
 	return 0;
 }

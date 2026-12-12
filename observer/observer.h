@@ -8,6 +8,17 @@
 /* Maximum number of processes (thread groups) observed at the same time. */
 #define MAX_TARGETS 1024
 
+/* Syscall numbers tracked individually (x86_64 has ~460). */
+#define MAX_SYSCALLS 512
+
+/* (process, syscall) pairs tracked by the per-syscall breakdown. */
+#define MAX_SYSCALL_SLOTS 16384
+
+/* Frames kept for each user-space stack trace. */
+#define MAX_STACK_DEPTH 20
+
+#define TASK_COMM_LEN 16
+
 /* One observed process, keyed by tgid in the `targets` map. */
 struct target_info {
 	/* PID given on the command line this process descends from. */
@@ -28,6 +39,36 @@ struct syscall_stats {
 	__u64 unmatched_exits;
 	/* Entry timestamps that could not be stored. */
 	__u64 start_failures;
+	/* Slow-syscall events lost because the ring buffer was full. */
+	__u64 slow_events_dropped;
+};
+
+/* Key of the per-syscall breakdown: one slot per process and syscall. */
+struct syscall_id_key {
+	__u32 tgid;
+	__u32 id;
+};
+
+/* Per-syscall counters of one process. */
+struct syscall_id_stats {
+	__u64 count;
+	__u64 errors;
+	/* Sum of durations, ns. */
+	__u64 total_ns;
+};
+
+/* One slow syscall, sent to user space through the ring buffer. */
+struct slow_event {
+	__u64 duration_ns;
+	__s64 ret;
+	__u32 tgid;
+	__u32 tid;
+	__u32 syscall_id;
+	/* Bytes written to stack by bpf_get_stack(), or a negative error. */
+	__s32 stack_size;
+	char comm[TASK_COMM_LEN];
+	/* User-space return addresses, innermost first. */
+	__u64 stack[MAX_STACK_DEPTH];
 };
 
 #endif /* OBSERVER_H */

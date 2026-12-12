@@ -91,6 +91,20 @@ sudo ./bazel-bin/observer/observer -t "$t"
 # Producer and consumer in one run -> results/<workload>-<ipc>-both.json
 ./run.sh market-data unix both
 
+# Test: per-syscall breakdown -> "syscalls" shows getpid ~10000/s and clock_nanosleep ~10/s
+python3 -c 'import os,time
+while 1:
+    [os.getpid() for _ in range(1000)]; time.sleep(0.1)'
+
+# Test: slowest syscalls -> "slowest" lists clock_nanosleep (~50000us) with a python stack
+python3 -c 'import time; [time.sleep(0.05) for _ in iter(int,1)]'
+
+# Top 3 slowest per interval, only calls of at least 1 ms
+sudo ./bazel-bin/observer/observer -n 3 -T 1000 <PID>
+
+# Pretty-print the slowest syscalls of a results file
+jq -c '.slowest[] | {syscall, duration_us, stack: .stack[:3]}' results/market-data-unix-consumer.json
+
 # Compare with strace (Ctrl+C after a few seconds; prints totals and errors)
 sudo strace -c -f -p <PID>
 

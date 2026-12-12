@@ -40,6 +40,9 @@ esac
 
 sudo=sudo
 [ "$(id -u)" -eq 0 ] && sudo=
+# Ask for the password now: the observer runs in the background, where sudo
+# cannot prompt for it.
+[ -z "$sudo" ] || sudo -v
 
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
@@ -48,25 +51,51 @@ bazel build //... >/dev/null
 bin=$root/bazel-bin
 out=$root/results/$workload-$ipc-$role.json
 mkdir -p "$root/results"
+log=$(mktemp)
 
 pids=()
 cleanup() {
+	# A stopped process only acts on the signal once it is continued.
 	kill "${pids[@]}" 2>/dev/null || true
+	kill -CONT "${pids[@]}" 2>/dev/null || true
 	wait 2>/dev/null || true
+	rm -f "$log"
 }
 trap cleanup EXIT
+
+die() {
+	echo "$0: $*" >&2
+	exit 1
+}
+
+# Start a binary stopped, so the observer can attach before its first
+# syscall. exec keeps the PID, so the observer sees the binary itself.
+start_paused() {
+	sh -c 'kill -STOP $$; exec "$0"' "$1" >/dev/null &
+}
+
+wait_stopped() {
+	local state
+	while :; do
+		state=$(ps -o stat= -p "$1") ||
+			die "process $1 exited before it could be observed"
+		case $state in *T*) return ;; esac
+		sleep 0.01
+	done
+}
 
 # Workloads open their input files relative to the variant directory.
 cd "$root/$workload/$dir"
 
-"$bin/$workload/$prefix-$ipc-producer" >/dev/null &
+# Both start stopped; the producer is released first, as before.
+start_paused "$bin/$workload/$prefix-$ipc-producer"
 producer=$!
 pids+=("$producer")
-sleep 0.5
-
-"$bin/$workload/$prefix-$ipc-consumer" >/dev/null &
+start_paused "$bin/$workload/$prefix-$ipc-consumer"
 consumer=$!
 pids+=("$consumer")
+wait_stopped "$producer"
+wait_stopped "$consumer"
 
 case $role in
 consumer) targets=("$consumer") ;;
@@ -74,11 +103,27 @@ producer) targets=("$producer") ;;
 both) targets=("$producer:producer" "$consumer:consumer") ;;
 esac
 
-$sudo "$bin/observer/observer" "${targets[@]}" >"$out" &
-pids+=("$!")
+# Attach the observer before the targets make their first syscall.
+$sudo "$bin/observer/observer" "${targets[@]}" >"$out" 2>"$log" &
+observer=$!
+pids+=("$observer")
+until grep -q '^Watching ' "$log"; do
+	kill -0 "$observer" 2>/dev/null || {
+		cat "$log" >&2
+		die "observer failed to start"
+	}
+	sleep 0.05
+done
+
+kill -CONT "$producer"
+sleep 0.5
+kill -CONT "$consumer"
 
 wait "$consumer" "$producer" || true
-# Let the observer emit the last interval.
-sleep 1.5
+# The observer reports the last interval and stops once its targets exit.
+status=0
+wait "$observer" || status=$?
+cat "$log" >&2
+[ "$status" -eq 0 ] || die "observer exited with status $status"
 
 echo "Observer output: $out ($(wc -l <"$out") samples)"
