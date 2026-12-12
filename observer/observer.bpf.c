@@ -39,8 +39,17 @@ static __always_inline struct syscall_stats *this_cpu_stats(void)
 static __always_inline __u32 duration_bucket(__u64 ns)
 {
 	/* TODO 1: Map ns to a bucket: <10us, <100us, <1ms, <10ms, >=10ms. */
-	(void)ns;
-	return 0;
+
+	if (ns < 10 * NSEC_PER_USEC) {
+		return 0;
+	} else if (ns < 100 * NSEC_PER_USEC) {
+		return 1;
+	} else if (ns < 1000 * NSEC_PER_USEC) {
+		return 2;
+	} else if (ns < 10 * NSEC_PER_MSEC) {
+		return 3;
+	}
+	return 4; // >= 10ms case
 }
 
 SEC("tracepoint/raw_syscalls/sys_enter")

@@ -44,3 +44,59 @@ bazel build //...
 # Watch observer output live while it runs
 tail -f results/market-data-shm-consumer.json
 ```
+
+## Testing the observer
+
+```bash
+# Check it loads (verifier OK) on a quiet process -> expect all zeros
+sleep 1000 &
+sudo ./bazel-bin/observer/observer $!
+
+# Run the observer on the newest python3 test process (use in a 2nd terminal)
+sudo ./bazel-bin/observer/observer $(pgrep -n python3)
+
+# Test: slow syscalls -> ~20 calls/s, almost all in the last box (>=10ms)
+python3 -c 'import time; [time.sleep(0.05) for _ in iter(int,1)]'
+
+# Test: medium syscalls -> most calls in the <1ms box
+python3 -c 'import time; [time.sleep(0.0005) for _ in iter(int,1)]'
+
+# Test: fast syscalls -> ~10000 calls/s in the first box (<10us), ~10 in the last
+python3 -c 'import os,time
+while 1:
+    [os.getpid() for _ in range(1000)]; time.sleep(0.1)'
+
+# Test: errors -> syscall_errors ~100/s (stat on a missing file fails)
+python3 -c 'import os,time; [(os.path.exists("/nope"), time.sleep(0.01)) for _ in iter(int,1)]'
+
+# Test: threads -> ~80 calls/s (4x the slow test), checks the per-thread map
+python3 -c 'import threading,time; [threading.Thread(target=lambda: [time.sleep(0.05) for _ in iter(int,1)]).start() for _ in range(4)]'
+
+# Compare with strace (Ctrl+C after a few seconds; prints totals and errors)
+sudo strace -c -f -p <PID>
+
+# List loaded BPF maps
+sudo bpftool map list
+
+# syscall_start should stay small (only threads currently inside a syscall)
+sudo bpftool map dump name syscall_start
+
+# stats: one value per CPU
+sudo bpftool map dump name stats
+
+# Read bpf_printk() debug output
+sudo cat /sys/kernel/tracing/trace_pipe
+
+# Real workloads: socket variants should show more syscalls than shm
+./run.sh market-data shm
+./run.sh market-data unix
+cat results/market-data-shm-consumer.json
+cat results/market-data-unix-consumer.json
+```
+
+Sanity checks on every output line:
+
+- the 5 histogram boxes add up to `syscall_count`
+- `start_failures` is 0
+- `unmatched_exits` is only non-zero in the first second
+- numbers stay roughly steady each second (if they keep growing, `stats_sub` is wrong)
