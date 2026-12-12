@@ -17,7 +17,7 @@
 #include "symbolize.h"
 
 #define MAX_ELF_CACHE 64
-#define MAX_PID_CACHE 8
+#define MAX_PID_CACHE 64
 #define MAX_SEGMENTS 16
 
 struct sym {

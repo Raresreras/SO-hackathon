@@ -1,9 +1,12 @@
 #define _GNU_SOURCE /* qsort_r */
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <getopt.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,19 +24,38 @@
 #define SAMPLE_INTERVAL_SEC 1
 #define NSEC_PER_SEC 1000000000LL
 #define NSEC_PER_USEC 1000ULL
+#define MAX_ROLE_LEN 32
 
 #define DEFAULT_TOP_N 5
 #define MAX_TOP_N 64
 #define DEFAULT_MIN_SLOW_US 10
 
+/* One observed process, as tracked by user space. */
+struct proc {
+	__u32 tgid;
+	struct target_info info;
+	/* Label from the command line (e.g. "producer"), inherited by children. */
+	char role[MAX_ROLE_LEN];
+	/* Totals at the previous sample, to compute per-interval deltas. */
+	struct syscall_stats prev;
+	/* Per-syscall totals, now and at the previous sample (MAX_SYSCALLS). */
+	struct syscall_id_stats *cur_id;
+	struct syscall_id_stats *prev_id;
+	/* Slowest syscalls of the current interval, unordered (top_n). */
+	struct slow_event *top;
+	int ntop;
+};
+
+static struct proc procs[MAX_TARGETS];
+static int nprocs;
+
 static volatile sig_atomic_t stopping;
 
-/* Slowest syscalls of the current interval, unordered. */
-static struct slow_event top[MAX_TOP_N];
-static int ntop;
 static int top_n = DEFAULT_TOP_N;
 static __u64 min_slow_ns = DEFAULT_MIN_SLOW_US * NSEC_PER_USEC;
 static volatile __u64 *report_min_ns;
+/* For the ring buffer callback, which may meet processes not seen yet. */
+static const struct bpf_map *targets_map;
 
 static void on_signal(int sign)
 {
@@ -44,14 +66,20 @@ static void on_signal(int sign)
 static void usage(const char *prog)
 {
 	fprintf(stderr,
-		"Usage: %s [-n N] [-T USEC] PID\n"
-		"  -n N     report the N slowest syscalls of each interval, "
-		"with\n"
-		"           their user-space stack (default %d, max %d, "
-		"0 = off)\n"
-		"  -T USEC  only consider syscalls of at least USEC us for "
+		"Usage: %s [-t] [-n N] [-T USEC] PID[:ROLE] [PID[:ROLE]...]\n"
+		"  PID[:ROLE]  process to observe, with an optional label\n"
+		"              (e.g. 1234:producer 1235:consumer)\n"
+		"  -t, --tree  also observe every descendant of the given "
+		"PIDs,\n"
+		"              both existing ones and those created later\n"
+		"  -n N        report the N slowest syscalls of each process "
+		"and\n"
+		"              interval, with their user-space stack (default "
+		"%d,\n"
+		"              max %d, 0 = off)\n"
+		"  -T USEC     only consider syscalls of at least USEC us for "
 		"the\n"
-		"           slowest list (default %d)\n",
+		"              slowest list (default %d)\n",
 		prog, DEFAULT_TOP_N, MAX_TOP_N, DEFAULT_MIN_SLOW_US);
 }
 
@@ -69,14 +97,46 @@ static int parse_long(const char *str, long min, long max, long *out)
 	return 0;
 }
 
-static int parse_pid(const char *str, pid_t *pid)
+static int parse_pid(const char *str, pid_t *pid, const char **end_out)
 {
+	char *end;
 	long val;
 
-	if (parse_long(str, 1, INT_MAX, &val))
+	errno = 0;
+	val = strtol(str, &end, 10);
+	if (errno || end == str || val <= 0 || val > INT_MAX)
 		return -1;
 
 	*pid = (pid_t)val;
+	*end_out = end;
+	return 0;
+}
+
+/* Parse "PID" or "PID:ROLE"; ROLE is limited to [A-Za-z0-9_-]. */
+static int parse_target(const char *str, pid_t *pid, char *role)
+{
+	const char *end;
+	size_t i, len;
+
+	if (parse_pid(str, pid, &end))
+		return -1;
+
+	role[0] = '\0';
+	if (*end == '\0')
+		return 0;
+	if (*end != ':')
+		return -1;
+
+	end++;
+	len = strlen(end);
+	if (len == 0 || len >= MAX_ROLE_LEN)
+		return -1;
+	for (i = 0; i < len; i++)
+		if (!isalnum((unsigned char)end[i]) && end[i] != '_' &&
+		    end[i] != '-')
+			return -1;
+
+	memcpy(role, end, len + 1);
 	return 0;
 }
 
@@ -108,6 +168,163 @@ static void print_json_str(const char *s)
 	putchar('"');
 }
 
+/*
+ * A pidfd refers to this exact process (it cannot be fooled by PID reuse)
+ * and becomes readable once every thread of the process has exited, even
+ * if its parent has not reaped it yet.
+ */
+static int open_target(pid_t pid)
+{
+	int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+
+	if (fd < 0)
+		fprintf(stderr, "Cannot watch PID %d: %s\n", pid,
+			errno == ESRCH ? "no such process (did it exit "
+					 "before the observer started?)"
+				       : strerror(errno));
+	return fd;
+}
+
+static bool target_exited(int pidfd)
+{
+	struct pollfd p = {.fd = pidfd, .events = POLLIN};
+
+	return poll(&p, 1, 0) > 0;
+}
+
+static struct proc *find_proc(__u32 tgid)
+{
+	int i;
+
+	for (i = 0; i < nprocs; i++)
+		if (procs[i].tgid == tgid)
+			return &procs[i];
+	return NULL;
+}
+
+static void free_proc(struct proc *p)
+{
+	free(p->cur_id);
+	free(p->prev_id);
+	free(p->top);
+}
+
+static struct proc *add_proc(__u32 tgid, const struct target_info *info,
+			     const char *role)
+{
+	struct proc *p;
+
+	if (nprocs >= MAX_TARGETS)
+		return NULL;
+
+	p = &procs[nprocs];
+	memset(p, 0, sizeof(*p));
+	p->tgid = tgid;
+	p->info = *info;
+	if (role)
+		snprintf(p->role, sizeof(p->role), "%s", role);
+
+	p->cur_id = calloc(MAX_SYSCALLS, sizeof(*p->cur_id));
+	p->prev_id = calloc(MAX_SYSCALLS, sizeof(*p->prev_id));
+	p->top = calloc(top_n ? top_n : 1, sizeof(*p->top));
+	if (!p->cur_id || !p->prev_id || !p->top) {
+		free_proc(p);
+		return NULL;
+	}
+
+	nprocs++;
+	return p;
+}
+
+/* Register a process in the BPF targets map and in the local table. */
+static int observe(const struct bpf_map *targets, __u32 tgid, __u32 root,
+		   __u32 parent, const char *role)
+{
+	struct target_info info = {
+		.root_tgid = root,
+		.parent_tgid = parent,
+	};
+	int err;
+
+	if (find_proc(tgid))
+		return 0;
+
+	err = bpf_map__update_elem(targets, &tgid, sizeof(tgid), &info,
+				   sizeof(info), BPF_NOEXIST);
+	if (err)
+		return err;
+
+	return add_proc(tgid, &info, role) ? 0 : -ENOMEM;
+}
+
+/*
+ * Add the existing descendants of a process. The kernel lists the children
+ * of every thread in /proc/PID/task/TID/children; this is only used to find
+ * which processes to observe, never to collect metrics.
+ */
+static void observe_descendants(const struct bpf_map *targets, __u32 tgid,
+				__u32 root, const char *role)
+{
+	char path[64];
+	struct dirent *de;
+	DIR *dir;
+
+	snprintf(path, sizeof(path), "/proc/%u/task", tgid);
+	dir = opendir(path);
+	if (!dir)
+		return;
+
+	while ((de = readdir(dir))) {
+		unsigned int child;
+		FILE *f;
+
+		if (!isdigit((unsigned char)de->d_name[0]))
+			continue;
+
+		snprintf(path, sizeof(path), "/proc/%u/task/%.16s/children",
+			 tgid, de->d_name);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+
+		while (fscanf(f, "%u", &child) == 1)
+			if (!find_proc(child) &&
+			    !observe(targets, child, root, tgid, role))
+				observe_descendants(targets, child, root, role);
+		fclose(f);
+	}
+	closedir(dir);
+}
+
+/* Pick up processes the kernel side added to targets since the last sample. */
+static void sync_targets(const struct bpf_map *targets)
+{
+	__u32 key, next, *prev_key = NULL;
+	struct target_info info;
+	const struct proc *ancestor;
+	struct proc *p;
+
+	while (!bpf_map__get_next_key(targets, prev_key, &next, sizeof(next))) {
+		key = next;
+		prev_key = &key;
+
+		if (bpf_map__lookup_elem(targets, &key, sizeof(key), &info,
+					 sizeof(info), 0))
+			continue;
+
+		p = find_proc(key);
+		if (p) {
+			p->info = info;
+			continue;
+		}
+
+		ancestor = find_proc(info.parent_tgid);
+		if (!ancestor)
+			ancestor = find_proc(info.root_tgid);
+		add_proc(key, &info, ancestor ? ancestor->role : NULL);
+	}
+}
+
 static void stats_add(struct syscall_stats *dst,
 		      const struct syscall_stats *src)
 {
@@ -136,19 +353,23 @@ static void stats_sub(struct syscall_stats *dst,
 	dst->slow_events_dropped -= src->slow_events_dropped;
 }
 
-static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
-		       int ncpus, struct syscall_stats *total)
+/* Sum the per-CPU stats of one process; all zero if it made no syscall. */
+static int read_totals(const struct bpf_map *map, __u32 tgid,
+		       struct syscall_stats *percpu, int ncpus,
+		       struct syscall_stats *total)
 {
-	__u32 zero = 0;
 	int cpu;
 	int err;
 
-	err = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu,
+	memset(total, 0, sizeof(*total));
+
+	err = bpf_map__lookup_elem(map, &tgid, sizeof(tgid), percpu,
 				   sizeof(*percpu) * ncpus, 0);
+	if (err == -ENOENT)
+		return 0;
 	if (err)
 		return err;
 
-	memset(total, 0, sizeof(*total));
 	for (cpu = 0; cpu < ncpus; cpu++)
 		stats_add(total, &percpu[cpu]);
 
@@ -156,82 +377,110 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 }
 
 /*
- * Per-syscall breakdown: sum each syscall's per-CPU counters and turn the
- * totals into per-interval deltas (written to delta, prev is updated).
+ * Per-syscall breakdown: walk every (process, syscall) slot once, sum its
+ * per-CPU counters and store the totals in the process's cur_id.
  */
 static int read_by_id(const struct bpf_map *map,
-		      struct syscall_id_stats *percpu, int ncpus,
-		      struct syscall_id_stats *prev,
-		      struct syscall_id_stats *delta)
+		      struct syscall_id_stats *percpu, int ncpus)
 {
-	struct syscall_id_stats cur;
-	__u32 id;
-	int cpu;
-	int err;
+	struct syscall_id_key key, next, *prev_key = NULL;
+	struct syscall_id_stats *cur;
+	struct proc *p;
+	int i, cpu, err;
 
-	for (id = 0; id < MAX_SYSCALLS; id++) {
-		err = bpf_map__lookup_elem(map, &id, sizeof(id), percpu,
+	for (i = 0; i < nprocs; i++)
+		memset(procs[i].cur_id, 0,
+		       MAX_SYSCALLS * sizeof(*procs[i].cur_id));
+
+	while (!bpf_map__get_next_key(map, prev_key, &next, sizeof(next))) {
+		key = next;
+		prev_key = &key;
+
+		p = find_proc(key.tgid);
+		if (!p || key.id >= MAX_SYSCALLS)
+			continue;
+
+		err = bpf_map__lookup_elem(map, &key, sizeof(key), percpu,
 					   sizeof(*percpu) * ncpus, 0);
+		if (err == -ENOENT)
+			continue;
 		if (err)
 			return err;
 
-		memset(&cur, 0, sizeof(cur));
+		cur = &p->cur_id[key.id];
 		for (cpu = 0; cpu < ncpus; cpu++) {
-			cur.count += percpu[cpu].count;
-			cur.errors += percpu[cpu].errors;
-			cur.total_ns += percpu[cpu].total_ns;
+			cur->count += percpu[cpu].count;
+			cur->errors += percpu[cpu].errors;
+			cur->total_ns += percpu[cpu].total_ns;
 		}
-
-		delta[id].count = cur.count - prev[id].count;
-		delta[id].errors = cur.errors - prev[id].errors;
-		delta[id].total_ns = cur.total_ns - prev[id].total_ns;
-		prev[id] = cur;
 	}
 	return 0;
 }
 
-/* Only syscalls that can still enter the top N are sent by the kernel. */
+/*
+ * Only syscalls that can still enter some process's top N are sent by the
+ * kernel: the floor is the lowest N-th slowest duration over all processes,
+ * or -T while any process has fewer than N.
+ */
 static void update_report_floor(void)
 {
-	__u64 floor = min_slow_ns;
-	int i;
+	__u64 floor = ~0ULL;
+	int i, j;
 
 	if (!top_n) {
 		*report_min_ns = ~0ULL;
 		return;
 	}
 
-	if (ntop == top_n) {
-		__u64 min = top[0].duration_ns;
+	for (i = 0; i < nprocs; i++) {
+		const struct proc *p = &procs[i];
+		__u64 min;
 
-		for (i = 1; i < ntop; i++)
-			if (top[i].duration_ns < min)
-				min = top[i].duration_ns;
-		if (min + 1 > floor)
+		if (p->ntop < top_n) {
+			floor = min_slow_ns;
+			break;
+		}
+		min = p->top[0].duration_ns;
+		for (j = 1; j < p->ntop; j++)
+			if (p->top[j].duration_ns < min)
+				min = p->top[j].duration_ns;
+		if (min + 1 < floor)
 			floor = min + 1;
 	}
+	if (floor < min_slow_ns)
+		floor = min_slow_ns;
 	*report_min_ns = floor;
 }
 
-/* Ring buffer callback: keep the event if it is among the N slowest. */
+/* Ring buffer callback: keep the event if it is among its process's N slowest. */
 static int on_slow_event(void *ctx, void *data, size_t size)
 {
 	const struct slow_event *e = data;
 	int i, min_i = 0;
+	struct proc *p;
 
 	(void)ctx;
 	if (size < sizeof(*e) || !top_n)
 		return 0;
 
-	if (ntop < top_n) {
-		top[ntop++] = *e;
-	} else {
-		for (i = 1; i < ntop; i++)
-			if (top[i].duration_ns < top[min_i].duration_ns)
-				min_i = i;
-		if (e->duration_ns <= top[min_i].duration_ns)
+	p = find_proc(e->tgid);
+	if (!p) {
+		/* A child created by fork since the last sample (-t). */
+		sync_targets(targets_map);
+		p = find_proc(e->tgid);
+		if (!p)
 			return 0;
-		top[min_i] = *e;
+	}
+
+	if (p->ntop < top_n) {
+		p->top[p->ntop++] = *e;
+	} else {
+		for (i = 1; i < p->ntop; i++)
+			if (p->top[i].duration_ns < p->top[min_i].duration_ns)
+				min_i = i;
+		if (e->duration_ns <= p->top[min_i].duration_ns)
+			return 0;
+		p->top[min_i] = *e;
 	}
 
 	update_report_floor();
@@ -257,17 +506,25 @@ static int cmp_id_count_desc(const void *a, const void *b, void *arg)
 	return x < y ? -1 : x > y;
 }
 
-static void print_by_id(const struct syscall_id_stats *delta)
+/* Print the per-syscall deltas of the interval and remember the totals. */
+static void print_by_id(struct proc *p)
 {
+	static struct syscall_id_stats delta[MAX_SYSCALLS];
 	static __u32 ids[MAX_SYSCALLS];
 	char buf[32];
 	int i, n = 0;
 	__u32 id;
 
-	for (id = 0; id < MAX_SYSCALLS; id++)
+	for (id = 0; id < MAX_SYSCALLS; id++) {
+		delta[id].count = p->cur_id[id].count - p->prev_id[id].count;
+		delta[id].errors = p->cur_id[id].errors - p->prev_id[id].errors;
+		delta[id].total_ns =
+			p->cur_id[id].total_ns - p->prev_id[id].total_ns;
 		if (delta[id].count)
 			ids[n++] = id;
-	qsort_r(ids, n, sizeof(ids[0]), cmp_id_count_desc, (void *)delta);
+	}
+	memcpy(p->prev_id, p->cur_id, MAX_SYSCALLS * sizeof(*p->cur_id));
+	qsort_r(ids, n, sizeof(ids[0]), cmp_id_count_desc, delta);
 
 	printf(",\"syscalls\":[");
 	for (i = 0; i < n; i++) {
@@ -283,16 +540,16 @@ static void print_by_id(const struct syscall_id_stats *delta)
 	printf("]");
 }
 
-static void print_slowest(pid_t pid)
+static void print_slowest(struct proc *p)
 {
 	char buf[512];
 	int i, f, nframes;
 
-	qsort(top, ntop, sizeof(top[0]), cmp_slow_desc);
+	qsort(p->top, p->ntop, sizeof(p->top[0]), cmp_slow_desc);
 
 	printf(",\"slowest\":[");
-	for (i = 0; i < ntop; i++) {
-		const struct slow_event *e = &top[i];
+	for (i = 0; i < p->ntop; i++) {
+		const struct slow_event *e = &p->top[i];
 		char name[32];
 
 		printf("%s{\"syscall\":\"%s\",\"tid\":%u,\"comm\":",
@@ -307,7 +564,8 @@ static void print_slowest(pid_t pid)
 		printf(",\"stack\":[");
 		nframes = e->stack_size > 0 ? e->stack_size / 8 : 0;
 		for (f = 0; f < nframes && f < MAX_STACK_DEPTH; f++) {
-			symbolize(pid, e->stack[f], f > 0, buf, sizeof(buf));
+			symbolize(p->tgid, e->stack[f], f > 0, buf,
+				  sizeof(buf));
 			if (f)
 				putchar(',');
 			print_json_str(buf);
@@ -315,14 +573,11 @@ static void print_slowest(pid_t pid)
 		printf("]}");
 	}
 	printf("]");
-
-	ntop = 0;
-	symbolize_flush_maps();
-	update_report_floor();
+	p->ntop = 0;
 }
 
-static void print_sample(pid_t pid, const struct syscall_stats *s,
-			 const struct syscall_id_stats *by_id)
+static void print_sample(long long ts, struct proc *p,
+			 const struct syscall_stats *s)
 {
 	unsigned long long calls = 0;
 	int b;
@@ -330,7 +585,12 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		calls += s->duration_hist[b];
 
-	printf("{\"timestamp\":%lld,\"pid\":%d", (long long)time(NULL), pid);
+	printf("{\"timestamp\":%lld,\"pid\":%u", ts, p->tgid);
+	if (p->role[0])
+		printf(",\"role\":\"%s\"", p->role);
+	if (p->info.parent_tgid)
+		printf(",\"ppid\":%u,\"root\":%u", p->info.parent_tgid,
+		       p->info.root_tgid);
 	printf(",\"syscall_count\":%llu", calls);
 	printf(",\"syscall_errors\":%llu", (unsigned long long)s->errors);
 	printf(",\"unmatched_exits\":%llu",
@@ -342,37 +602,74 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 		printf("%s%llu", b ? "," : "",
 		       (unsigned long long)s->duration_hist[b]);
 	printf("]");
-	print_by_id(by_id);
+	print_by_id(p);
 	if (top_n) {
 		printf(",\"slow_events_dropped\":%llu",
 		       (unsigned long long)s->slow_events_dropped);
-		print_slowest(pid);
+		print_slowest(p);
 	}
+	if (p->info.exited)
+		printf(",\"exited\":true");
 	printf("}\n");
-	fflush(stdout);
+}
+
+/* Drop an exited process from every map. */
+static void forget_proc(struct observer_bpf *skel, const struct proc *p)
+{
+	struct syscall_id_key key = {.tgid = p->tgid};
+
+	for (key.id = 0; key.id < MAX_SYSCALLS; key.id++)
+		if (p->cur_id[key.id].count)
+			bpf_map__delete_elem(skel->maps.syscall_stats_by_id,
+					     &key, sizeof(key), 0);
+	bpf_map__delete_elem(skel->maps.stats, &p->tgid, sizeof(p->tgid), 0);
+	bpf_map__delete_elem(skel->maps.targets, &p->tgid, sizeof(p->tgid), 0);
 }
 
 /*
- * A pidfd refers to this exact process (it cannot be fooled by PID reuse)
- * and becomes readable once every thread of the process has exited.
+ * Print one line per observed process for the last interval. Processes that
+ * exited are reported one last time and then forgotten.
  */
-static int open_target(pid_t pid)
+static int sample(struct observer_bpf *skel, struct syscall_stats *percpu,
+		  struct syscall_id_stats *percpu_id, int ncpus)
 {
-	int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+	long long ts = (long long)time(NULL);
+	struct syscall_stats cur, delta;
+	int i, kept = 0;
+	int err;
 
-	if (fd < 0)
-		fprintf(stderr, "Cannot watch PID %d: %s\n", pid,
-			errno == ESRCH ? "no such process (did it exit "
-					 "before the observer started?)"
-				       : strerror(errno));
-	return fd;
-}
+	sync_targets(skel->maps.targets);
 
-static int target_exited(int pidfd)
-{
-	struct pollfd p = {.fd = pidfd, .events = POLLIN};
+	err = read_by_id(skel->maps.syscall_stats_by_id, percpu_id, ncpus);
+	if (err)
+		return err;
 
-	return poll(&p, 1, 0) > 0;
+	for (i = 0; i < nprocs; i++) {
+		struct proc *p = &procs[i];
+
+		err = read_totals(skel->maps.stats, p->tgid, percpu, ncpus,
+				  &cur);
+		if (err)
+			return err;
+
+		delta = cur;
+		stats_sub(&delta, &p->prev);
+		p->prev = cur;
+		print_sample(ts, p, &delta);
+
+		if (p->info.exited) {
+			forget_proc(skel, p);
+			free_proc(p);
+			continue;
+		}
+		procs[kept++] = *p;
+	}
+	nprocs = kept;
+	fflush(stdout);
+
+	symbolize_flush_maps();
+	update_report_floor();
+	return 0;
 }
 
 static long long now_ns(void)
@@ -385,26 +682,33 @@ static long long now_ns(void)
 
 int main(int argc, char **argv)
 {
-	static struct syscall_id_stats prev_id[MAX_SYSCALLS];
-	static struct syscall_id_stats delta_id[MAX_SYSCALLS];
-	struct syscall_stats prev = {0}, cur, delta;
+	static const struct option long_opts[] = {
+		{"tree", no_argument, NULL, 't'},
+		{"help", no_argument, NULL, 'h'},
+		{0},
+	};
 	struct syscall_id_stats *percpu_id = NULL;
 	struct syscall_stats *percpu = NULL;
 	struct observer_bpf *skel = NULL;
 	struct ring_buffer *rb = NULL;
-	struct pollfd pfds[2];
+	struct target_info info;
 	long long next, left;
-	int exited = 0;
-	int pidfd = -1;
+	int *pidfds = NULL;
+	int ntargets = 0;
+	bool tree = false;
 	int ret = 1;
 	int ncpus;
 	long val;
-	pid_t pid;
 	int opt;
 	int err;
+	int i;
 
-	while ((opt = getopt(argc, argv, "n:T:h")) != -1) {
+	while ((opt = getopt_long(argc, argv, "tn:T:h", long_opts, NULL)) !=
+	       -1) {
 		switch (opt) {
+		case 't':
+			tree = true;
+			break;
 		case 'n':
 			if (parse_long(optarg, 0, MAX_TOP_N, &val)) {
 				usage(argv[0]);
@@ -428,20 +732,41 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
-	if (optind != argc - 1 || parse_pid(argv[optind], &pid)) {
+	if (optind >= argc) {
 		usage(argv[0]);
 		return 1;
 	}
 
-	pidfd = open_target(pid);
-	if (pidfd < 0)
+	pidfds = calloc(argc - optind, sizeof(*pidfds));
+	if (!pidfds) {
+		perror("calloc");
 		return 1;
+	}
+
+	/*
+	 * Validate every target before touching the kernel, and hold a pidfd
+	 * on each to tell later whether it exited before we attached.
+	 */
+	for (i = optind; i < argc; i++) {
+		char role[MAX_ROLE_LEN];
+		pid_t pid;
+
+		if (parse_target(argv[i], &pid, role)) {
+			fprintf(stderr, "Invalid target '%s'\n", argv[i]);
+			usage(argv[0]);
+			goto out;
+		}
+		pidfds[ntargets] = open_target(pid);
+		if (pidfds[ntargets] < 0)
+			goto out;
+		ntargets++;
+	}
 
 	ncpus = libbpf_num_possible_cpus();
 	if (ncpus <= 0) {
 		fprintf(stderr, "Cannot determine CPU count: %s\n",
 			strerror(-ncpus));
-		return 1;
+		goto out;
 	}
 
 	percpu = calloc(ncpus, sizeof(*percpu));
@@ -456,7 +781,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Failed to open BPF object\n");
 		goto out;
 	}
-	skel->rodata->target_tgid = pid;
+	skel->rodata->follow_children = tree;
+	/* Without -t the fork hook has nothing to do. */
+	bpf_program__set_autoload(skel->progs.on_fork, tree);
 
 	err = observer_bpf__load(skel);
 	if (err) {
@@ -464,8 +791,26 @@ int main(int argc, char **argv)
 			strerror(-err));
 		goto out;
 	}
-
+	targets_map = skel->maps.targets;
 	report_min_ns = &skel->data->report_min_ns;
+
+	/* Register the targets before attaching, so no syscall is missed. */
+	for (i = optind; i < argc; i++) {
+		char role[MAX_ROLE_LEN];
+		pid_t pid;
+
+		parse_target(argv[i], &pid, role); /* validated above */
+		err = observe(skel->maps.targets, pid, pid, 0,
+			      role[0] ? role : NULL);
+		if (err) {
+			fprintf(stderr, "Cannot observe PID %d: %s\n", pid,
+				strerror(-err));
+			goto out;
+		}
+		if (tree)
+			observe_descendants(skel->maps.targets, pid, pid,
+					    role[0] ? role : NULL);
+	}
 	update_report_floor();
 
 	rb = ring_buffer__new(bpf_map__fd(skel->maps.slow_events),
@@ -484,8 +829,23 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
-	/* Whatever it did before this point was not seen. */
-	if (target_exited(pidfd)) {
+	/*
+	 * A target that exited before the programs were attached was never
+	 * marked as exited by the kernel side and would be reported as idle
+	 * forever. Once attached, sched_process_exit runs before the pidfd
+	 * becomes readable, so an exited target with exited == 0 was missed.
+	 */
+	for (i = 0; i < ntargets; i++) {
+		char role[MAX_ROLE_LEN];
+		pid_t pid;
+
+		parse_target(argv[optind + i], &pid, role);
+		if (!target_exited(pidfds[i]))
+			continue;
+		if (!bpf_map__lookup_elem(skel->maps.targets, &pid, sizeof(pid),
+					  &info, sizeof(info), 0) &&
+		    info.exited)
+			continue;
 		fprintf(stderr,
 			"PID %d exited before the observer attached; "
 			"nothing was observed\n",
@@ -495,68 +855,46 @@ int main(int argc, char **argv)
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
-	fprintf(stderr, "Watching PID %d; Ctrl-C to stop.\n", pid);
-
-	pfds[0] = (struct pollfd){.fd = ring_buffer__epoll_fd(rb),
-				  .events = POLLIN};
-	pfds[1] = (struct pollfd){.fd = pidfd, .events = POLLIN};
+	fprintf(stderr, "Watching %d process(es)%s; Ctrl-C to stop.\n", nprocs,
+		tree ? " and their descendants" : "");
 
 	next = now_ns() + SAMPLE_INTERVAL_SEC * NSEC_PER_SEC;
-	while (!stopping && !exited) {
-		/*
-		 * Collect slow syscalls until the end of the interval, or
-		 * until the target exits: then report the partial interval
-		 * and stop.
-		 */
+	while (!stopping && nprocs > 0) {
+		/* Collect slow syscalls until the end of the interval. */
 		left = next - now_ns();
 		if (left > 0) {
-			if (poll(pfds, 2, (int)((left + 999999) / 1000000)) <
-			    0) {
-				if (errno == EINTR)
-					continue;
-				perror("poll");
+			err = ring_buffer__poll(
+				rb, (int)((left + 999999) / 1000000));
+			if (err < 0 && err != -EINTR) {
+				fprintf(stderr, "Ring buffer error: %s\n",
+					strerror(-err));
 				goto out;
 			}
-			if (pfds[0].revents) {
-				err = ring_buffer__consume(rb);
-				if (err < 0) {
-					fprintf(stderr,
-						"Ring buffer error: %s\n",
-						strerror(-err));
-					goto out;
-				}
-			}
-			if (!pfds[1].revents)
-				continue;
-			exited = 1;
-		} else {
-			next += SAMPLE_INTERVAL_SEC * NSEC_PER_SEC;
+			continue; /* on Ctrl-C, don't emit a partial interval */
 		}
+		next += SAMPLE_INTERVAL_SEC * NSEC_PER_SEC;
 		ring_buffer__consume(rb);
 
-		err = read_totals(skel->maps.stats, percpu, ncpus, &cur);
-		if (!err)
-			err = read_by_id(skel->maps.syscall_stats_by_id,
-					 percpu_id, ncpus, prev_id, delta_id);
+		err = sample(skel, percpu, percpu_id, ncpus);
 		if (err) {
 			fprintf(stderr, "Failed to read stats: %s\n",
 				strerror(-err));
 			goto out;
 		}
-		delta = cur;
-		stats_sub(&delta, &prev);
-		prev = cur;
-		print_sample(pid, &delta, delta_id);
 	}
-	if (exited)
-		fprintf(stderr, "PID %d exited; stopping.\n", pid);
+	if (!stopping)
+		fprintf(stderr, "All observed processes exited.\n");
 	ret = 0;
 
 out:
 	ring_buffer__free(rb);
 	observer_bpf__destroy(skel);
+	for (i = 0; i < ntargets; i++)
+		close(pidfds[i]);
+	for (i = 0; i < nprocs; i++)
+		free_proc(&procs[i]);
+	free(pidfds);
 	free(percpu_id);
 	free(percpu);
-	close(pidfd);
 	return ret;
 }

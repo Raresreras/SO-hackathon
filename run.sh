@@ -2,13 +2,15 @@
 # Usage: ./run.sh <workload> <ipc> [role]
 #   workload: market-data | cpu-intensive | io-intensive
 #   ipc:      shm | unix | net
-#   role:     consumer (default) | producer
+#   role:     consumer (default) | producer | both
+#             (both: one observer watches producer and consumer together,
+#             each JSON line carries "pid" and "role")
 # Output:     results/<workload>-<ipc>-<role>.json (one JSON object per line)
 
 set -euo pipefail
 
 usage() {
-	echo "Usage: $0 <market-data|cpu-intensive|io-intensive> <shm|unix|net> [consumer|producer]" >&2
+	echo "Usage: $0 <market-data|cpu-intensive|io-intensive> <shm|unix|net> [consumer|producer|both]" >&2
 	exit 1
 }
 
@@ -32,7 +34,7 @@ net) dir=net-sock ;;
 esac
 
 case $role in
-consumer | producer) ;;
+consumer | producer | both) ;;
 *) usage ;;
 esac
 
@@ -82,52 +84,43 @@ wait_stopped() {
 	done
 }
 
-# Attach the observer to the stopped target, then let the target run.
-observe() {
-	target=$1
-	wait_stopped "$target"
-	$sudo "$bin/observer/observer" "$target" >"$out" 2>"$log" &
-	observer=$!
-	pids+=("$observer")
-	until grep -q '^Watching PID' "$log"; do
-		kill -0 "$observer" 2>/dev/null || {
-			cat "$log" >&2
-			die "observer failed to start"
-		}
-		sleep 0.05
-	done
-	kill -CONT "$target"
-}
-
 # Workloads open their input files relative to the variant directory.
 cd "$root/$workload/$dir"
 
-# The producer must start first.
-if [ "$role" = producer ]; then
-	start_paused "$bin/$workload/$prefix-$ipc-producer"
-	producer=$!
-	pids+=("$producer")
-	observe "$producer"
-else
-	"$bin/$workload/$prefix-$ipc-producer" >/dev/null &
-	producer=$!
-	pids+=("$producer")
-fi
-sleep 0.5
+# Both start stopped; the producer is released first, as before.
+start_paused "$bin/$workload/$prefix-$ipc-producer"
+producer=$!
+pids+=("$producer")
+start_paused "$bin/$workload/$prefix-$ipc-consumer"
+consumer=$!
+pids+=("$consumer")
+wait_stopped "$producer"
+wait_stopped "$consumer"
 
-if [ "$role" = consumer ]; then
-	start_paused "$bin/$workload/$prefix-$ipc-consumer"
-	consumer=$!
-	pids+=("$consumer")
-	observe "$consumer"
-else
-	"$bin/$workload/$prefix-$ipc-consumer" >/dev/null &
-	consumer=$!
-	pids+=("$consumer")
-fi
+case $role in
+consumer) targets=("$consumer") ;;
+producer) targets=("$producer") ;;
+both) targets=("$producer:producer" "$consumer:consumer") ;;
+esac
+
+# Attach the observer before the targets make their first syscall.
+$sudo "$bin/observer/observer" "${targets[@]}" >"$out" 2>"$log" &
+observer=$!
+pids+=("$observer")
+until grep -q '^Watching ' "$log"; do
+	kill -0 "$observer" 2>/dev/null || {
+		cat "$log" >&2
+		die "observer failed to start"
+	}
+	sleep 0.05
+done
+
+kill -CONT "$producer"
+sleep 0.5
+kill -CONT "$consumer"
 
 wait "$consumer" "$producer" || true
-# The observer reports the last interval and stops once its target exits.
+# The observer reports the last interval and stops once its targets exit.
 status=0
 wait "$observer" || status=$?
 cat "$log" >&2

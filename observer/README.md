@@ -14,13 +14,40 @@ sudo ./bazel-bin/observer/observer <PID>
 
 Expected output: one JSON line per second with `syscall_count`, `syscall_errors` and `syscall_duration_histogram`.
 
+### Observing several processes / a process tree
+
+The observer accepts several targets, each with an optional role label, and `-t` to follow a whole process tree:
+
+```console
+sudo ./bazel-bin/observer/observer PID[:ROLE] [PID[:ROLE]...]
+sudo ./bazel-bin/observer/observer 1234:producer 1235:consumer
+sudo ./bazel-bin/observer/observer -t $(pgrep -n bash)   # shell + all descendants
+```
+
+Every second it prints one JSON line **per observed process**, all with the same `timestamp`:
+
+```json
+{"timestamp":1765300000,"pid":1234,"role":"producer","syscall_count":5021,...}
+{"timestamp":1765300000,"pid":1235,"role":"consumer","syscall_count":4990,...}
+{"timestamp":1765300000,"pid":1300,"role":"consumer","ppid":1235,"root":1235,"syscall_count":12,...,"exited":true}
+```
+
+* `ppid` / `root`: only for processes found through `-t` (observed parent, and the command-line PID they descend from); they inherit the role of their ancestor.
+* `exited`: last line of a process; it is then dropped. The observer stops once every observed process has exited.
+
+How it works:
+
+* The kernel side filters on a `targets` hash map (tgid -> `struct target_info`) instead of a single `target_tgid` constant, and keeps the statistics in a per-CPU hash map keyed by tgid.
+* With `-t`, a `tp_btf/sched_process_fork` program adds every new process whose parent is observed (threads share the tgid and are already covered). It runs before the child is first scheduled, so none of its syscalls are missed. Descendants that already exist at startup are found from `/proc/PID/task/*/children` (only for discovery, not metrics).
+* `sched_process_exit` marks a process as exited when its last thread leaves (`signal->live == 0`); user space reports its final interval and then removes it from both maps.
+
 ### Per-syscall breakdown, slowest syscalls and stack traces
 
 ```console
-sudo ./bazel-bin/observer/observer [-n N] [-T USEC] PID
+sudo ./bazel-bin/observer/observer [-n N] [-T USEC] PID[:ROLE]...
 ```
 
-* `-n N`: how many of the slowest syscalls to report per interval (default 5, max 64, `0` turns it off).
+* `-n N`: how many of the slowest syscalls to report per process and interval (default 5, max 64, `0` turns it off).
 * `-T USEC`: only syscalls lasting at least this long can enter that list (default 10 us).
 
 Each JSON line gets three more fields (illustrative values):
@@ -33,16 +60,22 @@ Each JSON line gets three more fields (illustrative values):
             "stack":["__futex_abstimed_wait_common+0x7c (libc.so.6)","pthread_cond_wait+0x1d2 (libc.so.6)","main+0x9a (md-unix-consumer)"]}]
 ```
 
-* `syscalls`: every syscall that ran in the interval, sorted by count. Names come from `syscall_names.h`, which Bazel generates from `<asm/unistd.h>`.
-* `slowest`: the N slowest syscalls of the interval, slowest first. `stack` lists the user-space frames, innermost first.
+* `syscalls`: every syscall the process made in the interval, sorted by count. Names come from `syscall_names.h`, which Bazel generates from `<asm/unistd.h>`.
+* `slowest`: the N slowest syscalls of the process in the interval, slowest first. `stack` lists the user-space frames, innermost first.
 * `slow_events_dropped`: slow syscalls lost because the ring buffer was full (should stay 0).
 
 How it works:
 
-* `sys_exit` uses the syscall number in `ctx->id` to update a per-CPU array indexed by syscall number (`count`, `errors`, `total_ns`). User space sums the CPUs and subtracts the previous sample, just like for the totals.
-* A syscall that lasts at least `report_min_ns` is sent through a ring buffer (`BPF_MAP_TYPE_RINGBUF`). The event includes its user-space stack from `bpf_get_stack(..., BPF_F_USER_STACK)`. User space keeps the N slowest and raises `report_min_ns` to just above the N-th slowest so far, so the kernel only sends calls that can still make the list. The threshold resets to `-T` at the start of every interval.
+* `sys_exit` uses the syscall number in `ctx->id` to update a per-CPU hash map keyed by (tgid, syscall number) (`count`, `errors`, `total_ns`). User space walks the map once per sample, sums the CPUs and subtracts the previous sample of each process, just like for the totals.
+* A syscall that lasts at least `report_min_ns` is sent through a ring buffer (`BPF_MAP_TYPE_RINGBUF`). The event includes its user-space stack from `bpf_get_stack(..., BPF_F_USER_STACK)`. User space keeps the N slowest of each process and raises `report_min_ns` to just above the lowest N-th slowest of all processes, so the kernel only sends calls that can still make some list. The threshold resets to `-T` at the start of every interval.
 * Stack addresses are turned into `function+offset (module)` using `/proc/PID/maps` (to find which file is mapped where) and the ELF symbol tables (`symbolize.c`). If no symbol is found the frame is printed as `module+0xoffset`, which can be passed to `addr2line`.
 * The kernel walks user stacks through frame pointers. Code built without them, such as most distribution `libc` builds, may give short or partial stacks.
+* A slow call of a process that already exited is still reported, but its stack is printed as raw addresses: `/proc/PID/maps` is gone by the time the interval is printed.
+
+### Startup checks
+
+* Every PID is opened as a pidfd before the programs are loaded; a PID that does not exist is an error.
+* After attaching, a target that already exited without the kernel side seeing it is an error (`exited before the observer attached`): before, it was reported as idle forever. `run.sh` avoids this by starting the workloads stopped and releasing them only once the observer is attached.
 Bonus: extend the observer with the metrics below.
 
 ## Obeserved metrics per process
