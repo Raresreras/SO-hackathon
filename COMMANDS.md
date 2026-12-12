@@ -80,6 +80,20 @@ python3 -c 'import os,time; [(os.path.exists("/nope"), time.sleep(0.01)) for _ i
 # Test: threads -> ~80 calls/s (4x the slow test), checks the per-thread map
 python3 -c 'import threading,time; [threading.Thread(target=lambda: [time.sleep(0.05) for _ in iter(int,1)]).start() for _ in range(4)]'
 
+# Test: per-syscall breakdown -> "syscalls" shows getpid ~10000/s and clock_nanosleep ~10/s
+python3 -c 'import os,time
+while 1:
+    [os.getpid() for _ in range(1000)]; time.sleep(0.1)'
+
+# Test: slowest syscalls -> "slowest" lists clock_nanosleep (~50000us) with a python stack
+python3 -c 'import time; [time.sleep(0.05) for _ in iter(int,1)]'
+
+# Top 3 slowest per interval, only calls of at least 1 ms
+sudo ./bazel-bin/observer/observer -n 3 -T 1000 <PID>
+
+# Pretty-print the slowest syscalls of a results file
+jq -c '.slowest[] | {syscall, duration_us, stack: .stack[:3]}' results/market-data-unix-consumer.json
+
 # Compare with strace (Ctrl+C after a few seconds; prints totals and errors)
 sudo strace -c -f -p <PID>
 

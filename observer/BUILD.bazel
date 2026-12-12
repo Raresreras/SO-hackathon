@@ -40,11 +40,25 @@ cc_library(
     includes = ["."],
 )
 
+# Syscall number -> name table, from the kernel headers of the build host.
+genrule(
+    name = "syscall_names_h",
+    outs = ["syscall_names.h"],
+    cmd = "(echo '/* Generated from <asm/unistd.h>. */';" +
+          " echo 'static const char *const syscall_names[] = {';" +
+          " echo '#include <asm/unistd.h>' | clang -dM -E - |" +
+          " sed -n 's/^#define __NR_\\([a-z0-9_]*\\) \\([0-9][0-9]*\\)$$/\\t[\\2] = \"\\1\",/p' | sort -u;" +
+          " echo '};') > $@",
+)
+
 cc_binary(
     name = "observer",
     srcs = [
         "main.c",
         "observer.h",
+        "symbolize.c",
+        "symbolize.h",
+        ":syscall_names_h",
     ],
     copts = [
         "-Wall",

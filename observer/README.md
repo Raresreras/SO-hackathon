@@ -13,6 +13,36 @@ sudo ./bazel-bin/observer/observer <PID>
 ```
 
 Expected output: one JSON line per second with `syscall_count`, `syscall_errors` and `syscall_duration_histogram`.
+
+### Per-syscall breakdown, slowest syscalls and stack traces
+
+```console
+sudo ./bazel-bin/observer/observer [-n N] [-T USEC] PID
+```
+
+* `-n N`: how many of the slowest syscalls to report per interval (default 5, max 64, `0` turns it off).
+* `-T USEC`: only syscalls lasting at least this long can enter that list (default 10 us).
+
+Each JSON line gets three more fields (illustrative values):
+
+```json
+"syscalls":[{"name":"read","count":4980,"errors":0,"total_us":5120.3,"avg_us":1.03},
+            {"name":"futex","count":12,"errors":0,"total_us":98012.0,"avg_us":8167.67}],
+"slow_events_dropped":0,
+"slowest":[{"syscall":"futex","tid":1235,"comm":"md-unix-consume","duration_us":40211.7,"ret":0,
+            "stack":["__futex_abstimed_wait_common+0x7c (libc.so.6)","pthread_cond_wait+0x1d2 (libc.so.6)","main+0x9a (md-unix-consumer)"]}]
+```
+
+* `syscalls`: every syscall that ran in the interval, sorted by count. Names come from `syscall_names.h`, which Bazel generates from `<asm/unistd.h>`.
+* `slowest`: the N slowest syscalls of the interval, slowest first. `stack` lists the user-space frames, innermost first.
+* `slow_events_dropped`: slow syscalls lost because the ring buffer was full (should stay 0).
+
+How it works:
+
+* `sys_exit` uses the syscall number in `ctx->id` to update a per-CPU array indexed by syscall number (`count`, `errors`, `total_ns`). User space sums the CPUs and subtracts the previous sample, just like for the totals.
+* A syscall that lasts at least `report_min_ns` is sent through a ring buffer (`BPF_MAP_TYPE_RINGBUF`). The event includes its user-space stack from `bpf_get_stack(..., BPF_F_USER_STACK)`. User space keeps the N slowest and raises `report_min_ns` to just above the N-th slowest so far, so the kernel only sends calls that can still make the list. The threshold resets to `-T` at the start of every interval.
+* Stack addresses are turned into `function+offset (module)` using `/proc/PID/maps` (to find which file is mapped where) and the ELF symbol tables (`symbolize.c`). If no symbol is found the frame is printed as `module+0xoffset`, which can be passed to `addr2line`.
+* The kernel walks user stacks through frame pointers. Code built without them, such as most distribution `libc` builds, may give short or partial stacks.
 Bonus: extend the observer with the metrics below.
 
 ## Obeserved metrics per process
