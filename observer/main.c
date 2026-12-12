@@ -2,10 +2,12 @@
 #include <errno.h>
 #include <getopt.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/types.h>
@@ -350,6 +352,29 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 	fflush(stdout);
 }
 
+/*
+ * A pidfd refers to this exact process (it cannot be fooled by PID reuse)
+ * and becomes readable once every thread of the process has exited.
+ */
+static int open_target(pid_t pid)
+{
+	int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+
+	if (fd < 0)
+		fprintf(stderr, "Cannot watch PID %d: %s\n", pid,
+			errno == ESRCH ? "no such process (did it exit "
+					 "before the observer started?)"
+				       : strerror(errno));
+	return fd;
+}
+
+static int target_exited(int pidfd)
+{
+	struct pollfd p = {.fd = pidfd, .events = POLLIN};
+
+	return poll(&p, 1, 0) > 0;
+}
+
 static long long now_ns(void)
 {
 	struct timespec ts;
@@ -367,7 +392,10 @@ int main(int argc, char **argv)
 	struct syscall_stats *percpu = NULL;
 	struct observer_bpf *skel = NULL;
 	struct ring_buffer *rb = NULL;
+	struct pollfd pfds[2];
 	long long next, left;
+	int exited = 0;
+	int pidfd = -1;
 	int ret = 1;
 	int ncpus;
 	long val;
@@ -404,6 +432,10 @@ int main(int argc, char **argv)
 		usage(argv[0]);
 		return 1;
 	}
+
+	pidfd = open_target(pid);
+	if (pidfd < 0)
+		return 1;
 
 	ncpus = libbpf_num_possible_cpus();
 	if (ncpus <= 0) {
@@ -452,25 +484,54 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
+	/* Whatever it did before this point was not seen. */
+	if (target_exited(pidfd)) {
+		fprintf(stderr,
+			"PID %d exited before the observer attached; "
+			"nothing was observed\n",
+			pid);
+		goto out;
+	}
+
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	fprintf(stderr, "Watching PID %d; Ctrl-C to stop.\n", pid);
 
+	pfds[0] = (struct pollfd){.fd = ring_buffer__epoll_fd(rb),
+				  .events = POLLIN};
+	pfds[1] = (struct pollfd){.fd = pidfd, .events = POLLIN};
+
 	next = now_ns() + SAMPLE_INTERVAL_SEC * NSEC_PER_SEC;
-	while (!stopping) {
-		/* Collect slow syscalls until the end of the interval. */
+	while (!stopping && !exited) {
+		/*
+		 * Collect slow syscalls until the end of the interval, or
+		 * until the target exits: then report the partial interval
+		 * and stop.
+		 */
 		left = next - now_ns();
 		if (left > 0) {
-			err = ring_buffer__poll(
-				rb, (int)((left + 999999) / 1000000));
-			if (err < 0 && err != -EINTR) {
-				fprintf(stderr, "Ring buffer error: %s\n",
-					strerror(-err));
+			if (poll(pfds, 2, (int)((left + 999999) / 1000000)) <
+			    0) {
+				if (errno == EINTR)
+					continue;
+				perror("poll");
 				goto out;
 			}
-			continue;
+			if (pfds[0].revents) {
+				err = ring_buffer__consume(rb);
+				if (err < 0) {
+					fprintf(stderr,
+						"Ring buffer error: %s\n",
+						strerror(-err));
+					goto out;
+				}
+			}
+			if (!pfds[1].revents)
+				continue;
+			exited = 1;
+		} else {
+			next += SAMPLE_INTERVAL_SEC * NSEC_PER_SEC;
 		}
-		next += SAMPLE_INTERVAL_SEC * NSEC_PER_SEC;
 		ring_buffer__consume(rb);
 
 		err = read_totals(skel->maps.stats, percpu, ncpus, &cur);
@@ -487,6 +548,8 @@ int main(int argc, char **argv)
 		prev = cur;
 		print_sample(pid, &delta, delta_id);
 	}
+	if (exited)
+		fprintf(stderr, "PID %d exited; stopping.\n", pid);
 	ret = 0;
 
 out:
@@ -494,5 +557,6 @@ out:
 	observer_bpf__destroy(skel);
 	free(percpu_id);
 	free(percpu);
+	close(pidfd);
 	return ret;
 }
