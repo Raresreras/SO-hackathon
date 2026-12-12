@@ -348,6 +348,11 @@ static void stats_add(struct syscall_stats *dst,
 	dst->unmatched_exits += src->unmatched_exits;
 	dst->start_failures += src->start_failures;
 	dst->slow_events_dropped += src->slow_events_dropped;
+	dst->ctx_switches += src->ctx_switches;
+	dst->voluntary_ctx_switches += src->voluntary_ctx_switches;
+	dst->involuntary_ctx_switches += src->involuntary_ctx_switches;
+	dst->cpu_migrations += src->cpu_migrations;
+	dst->thread_events_dropped += src->thread_events_dropped;
 }
 
 static void stats_sub(struct syscall_stats *dst,
@@ -362,6 +367,66 @@ static void stats_sub(struct syscall_stats *dst,
 	dst->unmatched_exits -= src->unmatched_exits;
 	dst->start_failures -= src->start_failures;
 	dst->slow_events_dropped -= src->slow_events_dropped;
+	dst->ctx_switches -= src->ctx_switches;
+	dst->voluntary_ctx_switches -= src->voluntary_ctx_switches;
+	dst->involuntary_ctx_switches -= src->involuntary_ctx_switches;
+	dst->cpu_migrations -= src->cpu_migrations;
+	dst->thread_events_dropped -= src->thread_events_dropped;
+}
+
+/* Resident memory of a process now, from /proc/PID/statm; -1 if gone. */
+static long long read_rss_bytes(__u32 tgid)
+{
+	unsigned long long size, resident;
+	char path[64];
+	FILE *f;
+	int n;
+
+	snprintf(path, sizeof(path), "/proc/%u/statm", tgid);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	n = fscanf(f, "%llu %llu", &size, &resident);
+	fclose(f);
+	if (n != 2)
+		return -1;
+	return (long long)(resident * (unsigned long long)sysconf(_SC_PAGESIZE));
+}
+
+/* Ring buffer callback: print a thread_start / thread_exit line. */
+static int on_thread_event(void *ctx, void *data, size_t size)
+{
+	const struct thread_event *e = data;
+	const struct proc *p;
+
+	(void)ctx;
+	if (size < sizeof(*e))
+		return 0;
+
+	p = find_proc(e->tgid);
+	if (!p && e->process_boundary) {
+		/* A child created by fork since the last sample (-t). */
+		sync_targets(targets_map);
+		p = find_proc(e->tgid);
+	}
+
+	printf("{\"timestamp\":%lld,\"event\":\"%s\",\"pid\":%u,\"tid\":%u",
+	       (long long)time(NULL),
+	       e->type == THREAD_START ? "thread_start" : "thread_exit",
+	       e->tgid, e->tid);
+	if (p && p->role[0])
+		printf(",\"role\":\"%s\"", p->role);
+	printf(",\"comm\":");
+	print_json_str(e->comm);
+	if (e->type == THREAD_START)
+		printf(",\"parent_tid\":%u,\"new_process\":%s", e->parent_tid,
+		       e->process_boundary ? "true" : "false");
+	else
+		printf(",\"exit_code\":%d,\"last_thread\":%s", e->exit_code,
+		       e->process_boundary ? "true" : "false");
+	printf("}\n");
+	fflush(stdout);
+	return 0;
 }
 
 /* Sum the per-CPU stats of one process; all zero if it made no syscall. */
@@ -616,6 +681,7 @@ static void print_sample(long long ts, struct proc *p,
 			 const struct syscall_stats *s)
 {
 	unsigned long long calls = 0;
+	long long rss;
 	int b;
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
@@ -638,6 +704,18 @@ static void print_sample(long long ts, struct proc *p,
 		printf("%s%llu", b ? "," : "",
 		       (unsigned long long)s->duration_hist[b]);
 	printf("]");
+	printf(",\"context_switches\":%llu,\"voluntary_context_switches\":%llu"
+	       ",\"involuntary_context_switches\":%llu,\"cpu_migrations\":%llu",
+	       (unsigned long long)s->ctx_switches,
+	       (unsigned long long)s->voluntary_ctx_switches,
+	       (unsigned long long)s->involuntary_ctx_switches,
+	       (unsigned long long)s->cpu_migrations);
+	rss = p->info.exited ? -1 : read_rss_bytes(p->tgid);
+	if (rss >= 0)
+		printf(",\"rss_bytes\":%lld", rss);
+	if (s->thread_events_dropped)
+		printf(",\"thread_events_dropped\":%llu",
+		       (unsigned long long)s->thread_events_dropped);
 	print_by_id(p);
 	if (top_n) {
 		printf(",\"slow_events_dropped\":%llu",
@@ -817,9 +895,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Failed to open BPF object\n");
 		goto out;
 	}
+	/* The fork hook always runs: it also reports new threads. */
 	skel->rodata->follow_children = tree;
-	/* Without -t the fork hook has nothing to do. */
-	bpf_program__set_autoload(skel->progs.on_fork, tree);
 
 	err = observer_bpf__load(skel);
 	if (err) {
@@ -854,6 +931,13 @@ int main(int argc, char **argv)
 	if (!rb) {
 		err = -errno;
 		fprintf(stderr, "Failed to create ring buffer: %s\n",
+			strerror(-err));
+		goto out;
+	}
+	err = ring_buffer__add(rb, bpf_map__fd(skel->maps.thread_events),
+			       on_thread_event, NULL);
+	if (err) {
+		fprintf(stderr, "Failed to add thread ring buffer: %s\n",
 			strerror(-err));
 		goto out;
 	}

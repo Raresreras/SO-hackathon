@@ -6,6 +6,8 @@
 #             (both: one observer watches producer and consumer together,
 #             each JSON line carries "pid" and "role")
 # Output:     results/<workload>-<ipc>-<role>.json (one JSON object per line)
+#             Set RESULTS_DIR to write somewhere else (relative to the repo root
+#             or absolute).
 
 set -euo pipefail
 
@@ -49,8 +51,10 @@ cd "$root"
 bazel build //... >/dev/null
 
 bin=$root/bazel-bin
-out=$root/results/$workload-$ipc-$role.json
-mkdir -p "$root/results"
+results=${RESULTS_DIR:-results}
+case $results in /*) ;; *) results=$root/$results ;; esac
+mkdir -p "$results"
+out=$results/$workload-$ipc-$role.json
 log=$(mktemp)
 
 pids=()

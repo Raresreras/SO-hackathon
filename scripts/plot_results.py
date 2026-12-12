@@ -46,8 +46,13 @@ def load_ndjson(path):
     with open(path, "r") as f:
         for line in f:
             line = line.strip()
-            if line:
-                samples.append(json.loads(line))
+            if not line:
+                continue
+            sample = json.loads(line)
+            # thread_start / thread_exit lines are events, not per-second samples.
+            if "event" in sample:
+                continue
+            samples.append(sample)
     return samples
 
 
