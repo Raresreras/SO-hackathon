@@ -1,5 +1,7 @@
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_core_read.h>
+#include <bpf/bpf_tracing.h>
 #include "observer.h"
 
 #define NSEC_PER_USEC 1000ULL
@@ -7,7 +9,19 @@
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
-const volatile __u32 target_tgid;
+/*
+ * Observed processes, keyed by tgid. User space inserts the PIDs given on
+ * the command line; with follow_children set, on_fork adds every process
+ * they create, so a whole process tree is observed.
+ */
+const volatile bool follow_children;
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_TARGETS);
+	__type(key, __u32); /* tgid */
+	__type(value, struct target_info);
+} targets SEC(".maps");
 
 /* Syscall entry time per thread */
 struct {
@@ -17,23 +31,35 @@ struct {
 	__type(value, __u64); /* entry time, ns */
 } syscall_start SEC(".maps");
 
+/* Per-process statistics, one slot per CPU. */
 struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, __u32);
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(max_entries, MAX_TARGETS);
+	__type(key, __u32); /* tgid */
 	__type(value, struct syscall_stats);
 } stats SEC(".maps");
 
 static __always_inline bool is_target(__u64 pid_tgid)
 {
-	return (pid_tgid >> 32) == target_tgid;
+	__u32 tgid = pid_tgid >> 32;
+	struct target_info *info = bpf_map_lookup_elem(&targets, &tgid);
+
+	return info && !info->exited;
 }
 
-static __always_inline struct syscall_stats *this_cpu_stats(void)
+/* This CPU's stats for the process, created on first use. */
+static __always_inline struct syscall_stats *this_cpu_stats(__u64 pid_tgid)
 {
-	__u32 zero = 0;
+	struct syscall_stats zero = {};
+	__u32 tgid = pid_tgid >> 32;
+	struct syscall_stats *s;
 
-	return bpf_map_lookup_elem(&stats, &zero);
+	s = bpf_map_lookup_elem(&stats, &tgid);
+	if (s)
+		return s;
+
+	bpf_map_update_elem(&stats, &tgid, &zero, BPF_NOEXIST);
+	return bpf_map_lookup_elem(&stats, &tgid);
 }
 
 static __always_inline __u32 duration_bucket(__u64 ns)
@@ -74,11 +100,11 @@ int on_sys_enter(void *ctx)
 	ts = bpf_ktime_get_ns();
 
 	if (bpf_map_update_elem(&syscall_start, &pid_tgid, &ts, BPF_ANY)) {
-			// couldnt save it
-			// count the failure
-			stats = this_cpu_stats();
-			if (stats)
-					stats->start_failures++;
+		// couldnt save it
+		// count the failure
+		stats = this_cpu_stats(pid_tgid);
+		if (stats)
+			stats->start_failures++;
 	}
 
 	return 0;
@@ -106,9 +132,9 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	if (!is_target(pid_tgid))
 		return 0;
 
-	stats = this_cpu_stats();
+	stats = this_cpu_stats(pid_tgid);
 	if (!stats)
-			return 0;
+		return 0;
 
 	// Remember when this thread enter the kernel space
 	start = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
@@ -142,10 +168,53 @@ int on_thread_exit(void *ctx)
 {
 	/* TODO 4: Remove the exiting target thread's entry from syscall_start. */
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	__u32 tgid = pid_tgid >> 32;
+	struct task_struct *task;
+	struct target_info *info;
+
+	info = bpf_map_lookup_elem(&targets, &tgid);
+	if (!info || info->exited)
+		return 0;
 
 	// Delete the entry
-	if (is_target(pid_tgid))
-		bpf_map_delete_elem(&syscall_start, &pid_tgid);
+	bpf_map_delete_elem(&syscall_start, &pid_tgid);
+
+	/*
+	 * do_exit() decrements signal->live before this tracepoint, so it is 0
+	 * only for the last thread of the process. Mark the process as exited;
+	 * user space reports its last interval and then removes it.
+	 */
+	task = (struct task_struct *)bpf_get_current_task();
+	if (BPF_CORE_READ(task, signal, live.counter) == 0)
+		info->exited = 1;
+
+	return 0;
+}
+
+/*
+ * A new task was created. Threads share the tgid of their creator and are
+ * already covered; a new process whose parent is observed is added to
+ * targets. Runs before the child is first scheduled, so none of its
+ * syscalls are missed.
+ */
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(on_fork, struct task_struct *parent, struct task_struct *child)
+{
+	__u32 parent_tgid = parent->tgid;
+	__u32 child_tgid = child->tgid;
+	struct target_info *pinfo;
+	struct target_info info = {};
+
+	if (!follow_children || parent_tgid == child_tgid)
+		return 0;
+
+	pinfo = bpf_map_lookup_elem(&targets, &parent_tgid);
+	if (!pinfo || pinfo->exited)
+		return 0;
+
+	info.root_tgid = pinfo->root_tgid;
+	info.parent_tgid = parent_tgid;
+	bpf_map_update_elem(&targets, &child_tgid, &info, BPF_ANY);
 
 	return 0;
 }

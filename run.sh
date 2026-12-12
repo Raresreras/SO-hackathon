@@ -2,13 +2,15 @@
 # Usage: ./run.sh <workload> <ipc> [role]
 #   workload: market-data | cpu-intensive | io-intensive
 #   ipc:      shm | unix | net
-#   role:     consumer (default) | producer
+#   role:     consumer (default) | producer | both
+#             (both: one observer watches producer and consumer together,
+#             each JSON line carries "pid" and "role")
 # Output:     results/<workload>-<ipc>-<role>.json (one JSON object per line)
 
 set -euo pipefail
 
 usage() {
-	echo "Usage: $0 <market-data|cpu-intensive|io-intensive> <shm|unix|net> [consumer|producer]" >&2
+	echo "Usage: $0 <market-data|cpu-intensive|io-intensive> <shm|unix|net> [consumer|producer|both]" >&2
 	exit 1
 }
 
@@ -32,7 +34,7 @@ net) dir=net-sock ;;
 esac
 
 case $role in
-consumer | producer) ;;
+consumer | producer | both) ;;
 *) usage ;;
 esac
 
@@ -66,10 +68,13 @@ sleep 0.5
 consumer=$!
 pids+=("$consumer")
 
-target=$producer
-[ "$role" = consumer ] && target=$consumer
+case $role in
+consumer) targets=("$consumer") ;;
+producer) targets=("$producer") ;;
+both) targets=("$producer:producer" "$consumer:consumer") ;;
+esac
 
-$sudo "$bin/observer/observer" "$target" >"$out" &
+$sudo "$bin/observer/observer" "${targets[@]}" >"$out" &
 pids+=("$!")
 
 wait "$consumer" "$producer" || true
