@@ -41,6 +41,39 @@ struct syscall_stats {
 	__u64 start_failures;
 	/* Slow-syscall events lost because the ring buffer was full. */
 	__u64 slow_events_dropped;
+
+	/* A thread of the process left a CPU (sched_switch). */
+	__u64 ctx_switches;
+	/* It blocked (counted like nvcsw in /proc/PID/status). */
+	__u64 voluntary_ctx_switches;
+	/* It was preempted while still runnable (nivcsw). */
+	__u64 involuntary_ctx_switches;
+	/* A thread of the process moved to another CPU (sched_migrate_task). */
+	__u64 cpu_migrations;
+	/* Lifecycle events lost because the ring buffer was full. */
+	__u64 thread_events_dropped;
+};
+
+enum thread_event_type {
+	THREAD_START = 1,
+	THREAD_EXIT = 2,
+};
+
+/* Thread creation or exit, sent to user space through a ring buffer. */
+struct thread_event {
+	__u32 type; /* enum thread_event_type */
+	__u32 tgid;
+	__u32 tid;
+	/* THREAD_START: the thread that created it. */
+	__u32 parent_tid;
+	/* THREAD_EXIT: exit status, encoded as for wait(2). */
+	__s32 exit_code;
+	/*
+	 * THREAD_START: first thread of a new observed process (-t).
+	 * THREAD_EXIT: last thread of the process.
+	 */
+	__u32 process_boundary;
+	char comm[TASK_COMM_LEN];
 };
 
 /* Key of the per-syscall breakdown: one slot per process and syscall. */

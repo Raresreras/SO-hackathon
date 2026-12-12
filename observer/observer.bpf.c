@@ -7,6 +7,8 @@
 #define NSEC_PER_USEC 1000ULL
 #define NSEC_PER_MSEC 1000000ULL
 
+#define PF_EXITING 0x00000004
+
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
 /*
@@ -61,6 +63,12 @@ struct {
 	__uint(max_entries, 256 * 1024);
 } slow_events SEC(".maps");
 
+/* thread_start / thread_exit events, consumed by user space. */
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 64 * 1024);
+} thread_events SEC(".maps");
+
 static __always_inline bool is_target(__u64 pid_tgid)
 {
 	__u32 tgid = pid_tgid >> 32;
@@ -70,10 +78,9 @@ static __always_inline bool is_target(__u64 pid_tgid)
 }
 
 /* This CPU's stats for the process, created on first use. */
-static __always_inline struct syscall_stats *this_cpu_stats(__u64 pid_tgid)
+static __always_inline struct syscall_stats *stats_of(__u32 tgid)
 {
 	struct syscall_stats zero = {};
-	__u32 tgid = pid_tgid >> 32;
 	struct syscall_stats *s;
 
 	s = bpf_map_lookup_elem(&stats, &tgid);
@@ -82,6 +89,45 @@ static __always_inline struct syscall_stats *this_cpu_stats(__u64 pid_tgid)
 
 	bpf_map_update_elem(&stats, &tgid, &zero, BPF_NOEXIST);
 	return bpf_map_lookup_elem(&stats, &tgid);
+}
+
+static __always_inline struct syscall_stats *this_cpu_stats(__u64 pid_tgid)
+{
+	return stats_of(pid_tgid >> 32);
+}
+
+/* An observed process that still has live threads. */
+static __always_inline bool tgid_observed(__u32 tgid)
+{
+	struct target_info *info = bpf_map_lookup_elem(&targets, &tgid);
+
+	return info && !info->exited;
+}
+
+static __always_inline void emit_thread_event(__u32 type, __u32 tgid,
+					      __u32 tid, __u32 parent_tid,
+					      __s32 exit_code, __u32 boundary,
+					      const char *comm)
+{
+	struct thread_event *e;
+	struct syscall_stats *s;
+
+	e = bpf_ringbuf_reserve(&thread_events, sizeof(*e), 0);
+	if (!e) {
+		s = stats_of(tgid);
+		if (s)
+			s->thread_events_dropped++;
+		return;
+	}
+
+	e->type = type;
+	e->tgid = tgid;
+	e->tid = tid;
+	e->parent_tid = parent_tid;
+	e->exit_code = exit_code;
+	e->process_boundary = boundary;
+	bpf_probe_read_kernel_str(e->comm, sizeof(e->comm), comm);
+	bpf_ringbuf_submit(e, 0);
 }
 
 static __always_inline __u32 duration_bucket(__u64 ns)
@@ -249,6 +295,7 @@ int on_thread_exit(void *ctx)
 	__u32 tgid = pid_tgid >> 32;
 	struct task_struct *task;
 	struct target_info *info;
+	bool last;
 
 	info = bpf_map_lookup_elem(&targets, &tgid);
 	if (!info || info->exited)
@@ -263,7 +310,10 @@ int on_thread_exit(void *ctx)
 	 * user space reports its last interval and then removes it.
 	 */
 	task = (struct task_struct *)bpf_get_current_task();
-	if (BPF_CORE_READ(task, signal, live.counter) == 0)
+	last = BPF_CORE_READ(task, signal, live.counter) == 0;
+	emit_thread_event(THREAD_EXIT, tgid, (__u32)pid_tgid, 0,
+			  BPF_CORE_READ(task, exit_code), last, task->comm);
+	if (last)
 		info->exited = 1;
 
 	return 0;
@@ -271,8 +321,8 @@ int on_thread_exit(void *ctx)
 
 /*
  * A new task was created. Threads share the tgid of their creator and are
- * already covered; a new process whose parent is observed is added to
- * targets. Runs before the child is first scheduled, so none of its
+ * already covered (only a thread_start event is sent); with -t, a new
+ * process whose parent is observed is added to targets. Runs before the child is first scheduled, so none of its
  * syscalls are missed.
  */
 SEC("tp_btf/sched_process_fork")
@@ -283,16 +333,68 @@ int BPF_PROG(on_fork, struct task_struct *parent, struct task_struct *child)
 	struct target_info *pinfo;
 	struct target_info info = {};
 
-	if (!follow_children || parent_tgid == child_tgid)
-		return 0;
-
 	pinfo = bpf_map_lookup_elem(&targets, &parent_tgid);
 	if (!pinfo || pinfo->exited)
+		return 0;
+
+	if (parent_tgid == child_tgid) {
+		emit_thread_event(THREAD_START, child_tgid, child->pid,
+				  parent->pid, 0, 0, child->comm);
+		return 0;
+	}
+
+	if (!follow_children)
 		return 0;
 
 	info.root_tgid = pinfo->root_tgid;
 	info.parent_tgid = parent_tgid;
 	bpf_map_update_elem(&targets, &child_tgid, &info, BPF_ANY);
+	emit_thread_event(THREAD_START, child_tgid, child->pid, parent->pid, 0,
+			  1, child->comm);
 
+	return 0;
+}
+
+/*
+ * prev leaves the CPU. Runs for every task in the system, so the targets
+ * lookup comes first.
+ */
+SEC("tp_btf/sched_switch")
+int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
+	     struct task_struct *next, unsigned int prev_state)
+{
+	__u32 tgid = prev->tgid;
+	struct syscall_stats *s;
+
+	/* The final switch of an exiting thread is not counted by /proc. */
+	if (!tgid_observed(tgid) || (prev->flags & PF_EXITING))
+		return 0;
+
+	s = stats_of(tgid);
+	if (!s)
+		return 0;
+
+	s->ctx_switches++;
+	/* Same rule as the kernel's nvcsw / nivcsw. */
+	if (!preempt && prev_state)
+		s->voluntary_ctx_switches++;
+	else
+		s->involuntary_ctx_switches++;
+	return 0;
+}
+
+/* p moves to another CPU; runs in the context of whoever moves it. */
+SEC("tp_btf/sched_migrate_task")
+int BPF_PROG(on_migrate, struct task_struct *p, int dest_cpu)
+{
+	__u32 tgid = p->tgid;
+	struct syscall_stats *s;
+
+	if (!tgid_observed(tgid))
+		return 0;
+
+	s = stats_of(tgid);
+	if (s)
+		s->cpu_migrations++;
 	return 0;
 }

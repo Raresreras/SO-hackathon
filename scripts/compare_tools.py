@@ -102,6 +102,8 @@ def run_observer(prod_bin, cons_bin, workdir):
             line = line.strip()
             if line:
                 sample = json.loads(line)
+                if "event" in sample:  # thread_start / thread_exit
+                    continue
                 syscalls += sample.get("syscall_count", 0)
                 errors += sample.get("syscall_errors", 0)
     os.unlink(tmp.name)
