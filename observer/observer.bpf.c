@@ -60,6 +60,26 @@ int on_sys_enter(void *ctx)
 	 * entry timestamp (bpf_ktime_get_ns()) in syscall_start, keyed by
 	 * pid_tgid. Increment start_failures if the update fails.
 	 */
+
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct syscall_stats *stats;
+	__u64 ts;
+
+	if (!is_target(pid_tgid)) {
+		return 0;
+	}
+
+	// Remember when this thread enter the kernel space
+	ts = bpf_ktime_get_ns();
+
+    if (bpf_map_update_elem(&syscall_start, &pid_tgid, &ts, BPF_ANY)) {
+            // couldnt save it
+            // count the failure
+            stats = this_cpu_stats();
+            if (stats)
+                    stats->start_failures++;
+    }
+
 	return 0;
 }
 
