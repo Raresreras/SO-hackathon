@@ -28,5 +28,6 @@ int on_sys_enter(void *ctx)
 	count = bpf_map_lookup_elem(&syscall_count, &zero);
 	if (count)
 		__sync_fetch_and_add(count, 1);
+		bpf_printk("pid %u: syscall %%llu", tgid, *count);
 	return 0;
 }
