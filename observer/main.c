@@ -30,6 +30,17 @@
 #define MAX_TOP_N 64
 #define DEFAULT_MIN_SLOW_US 10
 
+#define MAX_FRAME_LEN 256
+/* Highest user-space address on x86_64, even with 5-level page tables. */
+#define MAX_USER_ADDR 0x00ffffffffffffffULL
+
+/* A slow syscall kept for the report, with its stack already symbolized. */
+struct slow_call {
+	struct slow_event e;
+	int nframes;
+	char frames[MAX_STACK_DEPTH][MAX_FRAME_LEN];
+};
+
 /* One observed process, as tracked by user space. */
 struct proc {
 	__u32 tgid;
@@ -42,7 +53,7 @@ struct proc {
 	struct syscall_id_stats *cur_id;
 	struct syscall_id_stats *prev_id;
 	/* Slowest syscalls of the current interval, unordered (top_n). */
-	struct slow_event *top;
+	struct slow_call *top;
 	int ntop;
 };
 
@@ -440,10 +451,10 @@ static void update_report_floor(void)
 			floor = min_slow_ns;
 			break;
 		}
-		min = p->top[0].duration_ns;
+		min = p->top[0].e.duration_ns;
 		for (j = 1; j < p->ntop; j++)
-			if (p->top[j].duration_ns < min)
-				min = p->top[j].duration_ns;
+			if (p->top[j].e.duration_ns < min)
+				min = p->top[j].e.duration_ns;
 		if (min + 1 < floor)
 			floor = min + 1;
 	}
@@ -452,10 +463,34 @@ static void update_report_floor(void)
 	*report_min_ns = floor;
 }
 
+/*
+ * Symbolize the stack now, while the process is (almost always) still
+ * alive: once it exits, /proc/PID/maps is gone and only raw addresses are
+ * left. Without frame pointers the kernel's stack walk can run into
+ * unrelated stack data, so stop at the first frame that cannot be a
+ * user-space return address (0 ends the chain).
+ */
+static void resolve_stack(__u32 tgid, struct slow_call *c)
+{
+	int f, n = c->e.stack_size > 0 ? c->e.stack_size / 8 : 0;
+
+	c->nframes = 0;
+	for (f = 0; f < n && f < MAX_STACK_DEPTH; f++) {
+		__u64 addr = c->e.stack[f];
+
+		if (!addr || addr > MAX_USER_ADDR)
+			break;
+		symbolize(tgid, addr, f > 0, c->frames[f],
+			  sizeof(c->frames[f]));
+		c->nframes++;
+	}
+}
+
 /* Ring buffer callback: keep the event if it is among its process's N slowest. */
 static int on_slow_event(void *ctx, void *data, size_t size)
 {
 	const struct slow_event *e = data;
+	struct slow_call *slot;
 	int i, min_i = 0;
 	struct proc *p;
 
@@ -473,15 +508,18 @@ static int on_slow_event(void *ctx, void *data, size_t size)
 	}
 
 	if (p->ntop < top_n) {
-		p->top[p->ntop++] = *e;
+		slot = &p->top[p->ntop++];
 	} else {
 		for (i = 1; i < p->ntop; i++)
-			if (p->top[i].duration_ns < p->top[min_i].duration_ns)
+			if (p->top[i].e.duration_ns <
+			    p->top[min_i].e.duration_ns)
 				min_i = i;
-		if (e->duration_ns <= p->top[min_i].duration_ns)
+		if (e->duration_ns <= p->top[min_i].e.duration_ns)
 			return 0;
-		p->top[min_i] = *e;
+		slot = &p->top[min_i];
 	}
+	slot->e = *e;
+	resolve_stack(p->tgid, slot);
 
 	update_report_floor();
 	return 0;
@@ -489,7 +527,8 @@ static int on_slow_event(void *ctx, void *data, size_t size)
 
 static int cmp_slow_desc(const void *a, const void *b)
 {
-	const struct slow_event *x = a, *y = b;
+	const struct slow_event *x = &((const struct slow_call *)a)->e;
+	const struct slow_event *y = &((const struct slow_call *)b)->e;
 
 	return x->duration_ns < y->duration_ns	 ? 1
 	       : x->duration_ns > y->duration_ns ? -1
@@ -542,14 +581,14 @@ static void print_by_id(struct proc *p)
 
 static void print_slowest(struct proc *p)
 {
-	char buf[512];
-	int i, f, nframes;
+	int i, f;
 
 	qsort(p->top, p->ntop, sizeof(p->top[0]), cmp_slow_desc);
 
 	printf(",\"slowest\":[");
 	for (i = 0; i < p->ntop; i++) {
-		const struct slow_event *e = &p->top[i];
+		const struct slow_call *c = &p->top[i];
+		const struct slow_event *e = &c->e;
 		char name[32];
 
 		printf("%s{\"syscall\":\"%s\",\"tid\":%u,\"comm\":",
@@ -562,13 +601,10 @@ static void print_slowest(struct proc *p)
 			printf(",\"stack_error\":%d", e->stack_size);
 
 		printf(",\"stack\":[");
-		nframes = e->stack_size > 0 ? e->stack_size / 8 : 0;
-		for (f = 0; f < nframes && f < MAX_STACK_DEPTH; f++) {
-			symbolize(p->tgid, e->stack[f], f > 0, buf,
-				  sizeof(buf));
+		for (f = 0; f < c->nframes; f++) {
 			if (f)
 				putchar(',');
-			print_json_str(buf);
+			print_json_str(c->frames[f]);
 		}
 		printf("]}");
 	}

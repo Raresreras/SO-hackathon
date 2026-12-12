@@ -70,7 +70,8 @@ How it works:
 * A syscall that lasts at least `report_min_ns` is sent through a ring buffer (`BPF_MAP_TYPE_RINGBUF`). The event includes its user-space stack from `bpf_get_stack(..., BPF_F_USER_STACK)`. User space keeps the N slowest of each process and raises `report_min_ns` to just above the lowest N-th slowest of all processes, so the kernel only sends calls that can still make some list. The threshold resets to `-T` at the start of every interval.
 * Stack addresses are turned into `function+offset (module)` using `/proc/PID/maps` (to find which file is mapped where) and the ELF symbol tables (`symbolize.c`). If no symbol is found the frame is printed as `module+0xoffset`, which can be passed to `addr2line`.
 * The kernel walks user stacks through frame pointers. Code built without them, such as most distribution `libc` builds, may give short or partial stacks.
-* A slow call of a process that already exited is still reported, but its stack is printed as raw addresses: `/proc/PID/maps` is gone by the time the interval is printed.
+* Stacks are symbolized as soon as the event arrives, while the process is almost always still alive, so short-lived processes get symbols too. A call whose process exited before its event was read is printed with raw addresses.
+* A stack stops at the first frame that is 0 or not a user-space address. Without frame pointers the kernel's walk can read unrelated stack data past that point (it used to show up as `0x0` followed by bytes of a string).
 
 ### Startup checks
 
