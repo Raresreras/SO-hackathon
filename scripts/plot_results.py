@@ -10,7 +10,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS_DIR = os.path.join(ROOT_DIR, "results")
 PLOTS_DIR = os.path.join(RESULTS_DIR, "plots")
 BUCKETS = ["<10us", "<100us", "<1ms", "<10ms", ">=10ms"]
