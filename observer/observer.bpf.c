@@ -107,32 +107,32 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 		return 0;
 
 	stats = this_cpu_stats();
-    if (!stats)
-            return 0;
+	if (!stats)
+			return 0;
 
-    // Remember when this thread enter the kernel space
-    start = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
-    if (!start) {
-        // Started before we attached
-        // no start time
-        stats->unmatched_exits++;
-        return 0;
-    }
+	// Remember when this thread enter the kernel space
+	start = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
+	if (!start) {
+		// Started before we attached
+		// no start time
+		stats->unmatched_exits++;
+		return 0;
+	}
 
-    duration = bpf_ktime_get_ns() - *start;
+	duration = bpf_ktime_get_ns() - *start;
 
-    // Deleting the entry
-    bpf_map_delete_elem(&syscall_start, &pid_tgid);
+	// Deleting the entry
+	bpf_map_delete_elem(&syscall_start, &pid_tgid);
 
-    int bucket = duration_bucket(duration);
+	int bucket = duration_bucket(duration);
 
-    if (bucket < SYSCALL_HIST_BUCKETS) {
-    	stats->duration_hist[bucket]++;
-    }
+	if (bucket < SYSCALL_HIST_BUCKETS) {
+		stats->duration_hist[bucket]++;
+	}
 
-    if (ctx->ret < 0) {
-    	stats->errors++;
-    }
+	if (ctx->ret < 0) {
+		stats->errors++;
+	}
 
 	return 0;
 }
@@ -141,5 +141,11 @@ SEC("tracepoint/sched/sched_process_exit")
 int on_thread_exit(void *ctx)
 {
 	/* TODO 4: Remove the exiting target thread's entry from syscall_start. */
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+
+	// Delete the entry
+	if (is_target(pid_tgid))
+		bpf_map_delete_elem(&syscall_start, &pid_tgid);
+
 	return 0;
 }
