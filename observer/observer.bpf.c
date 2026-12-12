@@ -52,6 +52,7 @@ static __always_inline __u32 duration_bucket(__u64 ns)
 	return 4; // >= 10ms case
 }
 
+// Close to a producer
 SEC("tracepoint/raw_syscalls/sys_enter")
 int on_sys_enter(void *ctx)
 {
@@ -72,17 +73,18 @@ int on_sys_enter(void *ctx)
 	// Remember when this thread enter the kernel space
 	ts = bpf_ktime_get_ns();
 
-    if (bpf_map_update_elem(&syscall_start, &pid_tgid, &ts, BPF_ANY)) {
-            // couldnt save it
-            // count the failure
-            stats = this_cpu_stats();
-            if (stats)
-                    stats->start_failures++;
-    }
+	if (bpf_map_update_elem(&syscall_start, &pid_tgid, &ts, BPF_ANY)) {
+			// couldnt save it
+			// count the failure
+			stats = this_cpu_stats();
+			if (stats)
+					stats->start_failures++;
+	}
 
 	return 0;
 }
 
+// Close to a consumer
 SEC("tracepoint/raw_syscalls/sys_exit")
 int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 {
@@ -93,6 +95,45 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	 *  - increment the matching duration_hist bucket
 	 *  - increment errors if ctx->ret < 0
 	 */
+
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct syscall_stats *stats;
+	__u64 *start;
+	__u64 duration;
+	__u32 b;
+
+	// pid isnt the target
+	if (!is_target(pid_tgid))
+		return 0;
+
+	stats = this_cpu_stats();
+    if (!stats)
+            return 0;
+
+    // Remember when this thread enter the kernel space
+    start = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
+    if (!start) {
+        // Started before we attached
+        // no start time
+        stats->unmatched_exits++;
+        return 0;
+    }
+
+    duration = bpf_ktime_get_ns() - *start;
+
+    // Deleting the entry
+    bpf_map_delete_elem(&syscall_start, &pid_tgid);
+
+    int bucket = duration_bucket(duration);
+
+    if (bucket < SYSCALL_HIST_BUCKETS) {
+    	stats->duration_hist[bucket]++;
+    }
+
+    if (ctx->ret < 0) {
+    	stats->errors++;
+    }
+
 	return 0;
 }
 
