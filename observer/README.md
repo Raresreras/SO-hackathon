@@ -13,6 +13,33 @@ sudo ./bazel-bin/observer/observer <PID>
 ```
 
 Expected output: one JSON line per second with `syscall_count`, `syscall_errors` and `syscall_duration_histogram`.
+
+### Observing several processes / a process tree
+
+The observer accepts several targets, each with an optional role label, and `-t` to follow a whole process tree:
+
+```console
+sudo ./bazel-bin/observer/observer PID[:ROLE] [PID[:ROLE]...]
+sudo ./bazel-bin/observer/observer 1234:producer 1235:consumer
+sudo ./bazel-bin/observer/observer -t $(pgrep -n bash)   # shell + all descendants
+```
+
+Every second it prints one JSON line **per observed process**, all with the same `timestamp`:
+
+```json
+{"timestamp":1765300000,"pid":1234,"role":"producer","syscall_count":5021,...}
+{"timestamp":1765300000,"pid":1235,"role":"consumer","syscall_count":4990,...}
+{"timestamp":1765300000,"pid":1300,"role":"consumer","ppid":1235,"root":1235,"syscall_count":12,...,"exited":true}
+```
+
+* `ppid` / `root`: only for processes found through `-t` (observed parent, and the command-line PID they descend from); they inherit the role of their ancestor.
+* `exited`: last line of a process; it is then dropped. The observer stops once every observed process has exited.
+
+How it works:
+
+* The kernel side filters on a `targets` hash map (tgid -> `struct target_info`) instead of a single `target_tgid` constant, and keeps the statistics in a per-CPU hash map keyed by tgid.
+* With `-t`, a `tp_btf/sched_process_fork` program adds every new process whose parent is observed (threads share the tgid and are already covered). It runs before the child is first scheduled, so none of its syscalls are missed. Descendants that already exist at startup are found from `/proc/PID/task/*/children` (only for discovery, not metrics).
+* `sched_process_exit` marks a process as exited when its last thread leaves (`signal->live == 0`); user space reports its final interval and then removes it from both maps.
 Bonus: extend the observer with the metrics below.
 
 ## Obeserved metrics per process

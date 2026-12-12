@@ -80,6 +80,17 @@ python3 -c 'import os,time; [(os.path.exists("/nope"), time.sleep(0.01)) for _ i
 # Test: threads -> ~80 calls/s (4x the slow test), checks the per-thread map
 python3 -c 'import threading,time; [threading.Thread(target=lambda: [time.sleep(0.05) for _ in iter(int,1)]).start() for _ in range(4)]'
 
+# Test: several processes at once -> one line per PID each second, with "role"
+sleep 1000 & a=$!; python3 -c 'import time; [time.sleep(0.05) for _ in iter(int,1)]' & b=$!
+sudo ./bazel-bin/observer/observer "$a:idle" "$b:sleeper"
+
+# Test: process tree (-t) -> children appear with "ppid"/"root", end with "exited":true
+bash -c 'while :; do ls >/dev/null; sleep 0.5; done' & t=$!
+sudo ./bazel-bin/observer/observer -t "$t"
+
+# Producer and consumer in one run -> results/<workload>-<ipc>-both.json
+./run.sh market-data unix both
+
 # Compare with strace (Ctrl+C after a few seconds; prints totals and errors)
 sudo strace -c -f -p <PID>
 
