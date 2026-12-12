@@ -52,6 +52,8 @@ struct pid_maps {
 	pid_t pid;
 	struct mapping *maps;
 	size_t nmaps;
+	/* Re-read once since the last flush, after an address was missing. */
+	int reloaded;
 };
 
 static struct elf_file elf_cache[MAX_ELF_CACHE];
@@ -184,29 +186,31 @@ static struct elf_file *get_elf(pid_t pid, const char *path)
 	return ef;
 }
 
-static struct pid_maps *get_maps(pid_t pid)
+static void free_maps(struct pid_maps *pm)
+{
+	size_t j;
+
+	for (j = 0; j < pm->nmaps; j++)
+		free(pm->maps[j].path);
+	free(pm->maps);
+	pm->maps = NULL;
+	pm->nmaps = 0;
+}
+
+/* (Re)load the file-backed mappings of pm->pid. */
+static void read_maps(struct pid_maps *pm)
 {
 	char path[64], line[4352], name[4096];
 	unsigned long long start, end, off;
-	struct pid_maps *pm;
 	struct mapping *grown;
 	FILE *f;
-	int i;
 
-	for (i = 0; i < npid; i++)
-		if (pid_cache[i].pid == pid)
-			return &pid_cache[i];
-	if (npid >= MAX_PID_CACHE)
-		return NULL;
+	free_maps(pm);
 
-	pm = &pid_cache[npid++];
-	memset(pm, 0, sizeof(*pm));
-	pm->pid = pid;
-
-	snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+	snprintf(path, sizeof(path), "/proc/%d/maps", pm->pid);
 	f = fopen(path, "r");
 	if (!f)
-		return pm;
+		return;
 
 	while (fgets(line, sizeof(line), f)) {
 		name[0] = '\0';
@@ -228,7 +232,34 @@ static struct pid_maps *get_maps(pid_t pid)
 			pm->nmaps++;
 	}
 	fclose(f);
+}
+
+static struct pid_maps *get_maps(pid_t pid)
+{
+	struct pid_maps *pm;
+	int i;
+
+	for (i = 0; i < npid; i++)
+		if (pid_cache[i].pid == pid)
+			return &pid_cache[i];
+	if (npid >= MAX_PID_CACHE)
+		return NULL;
+
+	pm = &pid_cache[npid++];
+	memset(pm, 0, sizeof(*pm));
+	pm->pid = pid;
+	read_maps(pm);
 	return pm;
+}
+
+static const struct mapping *find_mapping(const struct pid_maps *pm, __u64 addr)
+{
+	size_t i;
+
+	for (i = 0; pm && i < pm->nmaps; i++)
+		if (addr >= pm->maps[i].start && addr < pm->maps[i].end)
+			return &pm->maps[i];
+	return NULL;
 }
 
 static const struct sym *find_sym(const struct elf_file *ef, __u64 vaddr)
@@ -258,20 +289,21 @@ void symbolize(pid_t pid, __u64 addr, int is_return, char *buf, size_t len)
 {
 	/* A return address may point just past the end of the function. */
 	__u64 lookup = is_return && addr ? addr - 1 : addr;
-	const struct mapping *m = NULL;
+	const struct mapping *m;
 	const struct elf_file *ef;
-	const struct pid_maps *pm;
+	struct pid_maps *pm;
 	const struct sym *s;
 	const char *module;
 	__u64 file_off, vaddr;
 	size_t i;
 
 	pm = get_maps(pid);
-	for (i = 0; pm && i < pm->nmaps; i++) {
-		if (lookup >= pm->maps[i].start && lookup < pm->maps[i].end) {
-			m = &pm->maps[i];
-			break;
-		}
+	m = find_mapping(pm, lookup);
+	if (!m && pm && !pm->reloaded) {
+		/* Maybe mapped (e.g. dlopen) since the maps were read. */
+		pm->reloaded = 1;
+		read_maps(pm);
+		m = find_mapping(pm, lookup);
 	}
 	if (!m) {
 		snprintf(buf, len, "0x%llx", (unsigned long long)addr);
@@ -311,13 +343,9 @@ void symbolize(pid_t pid, __u64 addr, int is_return, char *buf, size_t len)
 
 void symbolize_flush_maps(void)
 {
-	size_t j;
 	int i;
 
-	for (i = 0; i < npid; i++) {
-		for (j = 0; j < pid_cache[i].nmaps; j++)
-			free(pid_cache[i].maps[j].path);
-		free(pid_cache[i].maps);
-	}
+	for (i = 0; i < npid; i++)
+		free_maps(&pid_cache[i]);
 	npid = 0;
 }
