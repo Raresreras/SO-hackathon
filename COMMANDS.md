@@ -43,6 +43,14 @@ bazel build //...
 
 # Watch observer output live while it runs
 tail -f results/market-data-shm-consumer.json
+
+# Run ALL combinations for the report (18 files in results/)
+for w in market-data cpu-intensive io-intensive; do
+  for i in shm unix net; do
+    ./run.sh $w $i consumer
+    ./run.sh $w $i producer
+  done
+done
 ```
 
 ## Testing the observer
@@ -86,6 +94,9 @@ sudo bpftool map dump name stats
 
 # Read bpf_printk() debug output
 sudo cat /sys/kernel/tracing/trace_pipe
+
+# Check code formatting (no output = OK; use -i instead of --dry-run to fix)
+clang-format --dry-run observer/observer.bpf.c observer/main.c
 
 # Real workloads: socket variants should show more syscalls than shm
 ./run.sh market-data shm
